@@ -35,6 +35,8 @@ public sealed class CombatSpec
     public string? NextEncounter { get; set; }
     /// <summary>第二个 Boss 单打（版本 15）：本幕已经打赢的第一个 Boss（具体 ID），只用于观测头部（与整局对齐），不影响战斗本身。</summary>
     public string? PrevEncounter { get; set; }
+    /// <summary>Shadowverse 角色本场战斗启用的卡牌体系 ID 列表（如 ["combo","fairy","evolution","unkilling"]）。</summary>
+    public List<string>? Archetypes { get; set; }
 }
 
 public sealed class CardSpec
@@ -47,13 +49,16 @@ public static class CombatSetup
 {
     public static async Task Start(CombatSpec spec)
     {
+        HeadlessRun.SelectedArchetypes = Snapshot.ArchetypeData(spec.PlayerSnapshot)?.SelectedArchetypeIds ?? spec.Archetypes;
         await HeadlessRun.CreateRun(spec.Character, spec.Ascension, spec.Seed);
         var state = RunManager.Instance.DebugOnlyGetState()!;
         var me = state.Players[0];
         state.CurrentActIndex = spec.Act;
 
         if (spec.PlayerSnapshot != null)
+        {
             Snapshot.Restore(me, spec.PlayerSnapshot);
+        }
         else if (spec.Deck != null)
         {
             me.Deck.Clear(silent: true);

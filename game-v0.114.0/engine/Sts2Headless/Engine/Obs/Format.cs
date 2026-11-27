@@ -109,6 +109,7 @@ public sealed partial class Observation
     /// （新列 14–19，战斗内、战斗外各自编号，写在 _cy 里）；帧头不扩。reset 带 "obs_format": 29 可要；各角色默认格式另定（FormatFor）。
     /// </summary>
     public const int FormatAll = 29;
+    public const int FormatShadowverse = 30;
     public const int TokFeats29 = 30, CandFeats29 = 20, CandFeats26 = 14;
     public static int? FormatOverride;
     /// <summary>这一帧是格式 20、21 及以上，格式 22，格式 23（Encode 开头设、结尾清；Preview 等静态方法按它分支）。
@@ -138,6 +139,8 @@ public sealed partial class Observation
         MegaCrit.Sts2.Core.Models.Characters.Ironclad => FormatAll,            // 2026-11-20 起 29（铁甲战士决策记录第 27 条；之前 28，再之前 22；旧格式 reset 带 "obs_format" 仍可要）
         MegaCrit.Sts2.Core.Models.Characters.Necrobinder => FormatIron2,       // 2026-11-17 起 28（亡灵契约师决策记录第 2 条；格式 22 的帧 reset 带 "obs_format": 22 仍可要）
         MegaCrit.Sts2.Core.Models.Characters.Fool => FormatFool4,      // 2026-11-14 起 27（格式 24、25、26 的帧 reset 带 "obs_format" 仍可要）
+        shadowversebydmod.Scripts.Characters.ForestcraftCharacterBase => FormatShadowverse,
+        not null when c.GetType().Assembly != typeof(CharacterModel).Assembly => FormatAll,
         _ => FormatVersion,
     };
 }

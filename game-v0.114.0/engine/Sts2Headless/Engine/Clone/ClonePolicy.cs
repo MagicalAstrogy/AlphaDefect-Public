@@ -16,7 +16,11 @@ namespace Sts2Headless;
 public static class ClonePolicy
 {
     /// <summary>根所在的程序集：游戏本体与引擎本身。BCL、Harmony、GodotSharp、SmartFormat 等的静态字段不进根（它们不存局面）。</summary>
-    public static IEnumerable<Assembly> RootAssemblies => new[] { typeof(MegaCrit.Sts2.Core.Runs.RunManager).Assembly, typeof(ClonePolicy).Assembly };
+    public static IEnumerable<Assembly> RootAssemblies => AppDomain.CurrentDomain.GetAssemblies().Where(a =>
+        a == typeof(MegaCrit.Sts2.Core.Runs.RunManager).Assembly || a == typeof(ClonePolicy).Assembly
+        || a == typeof(shadowversebydmod.Scripts.EvoPoint.EvoPointState).Assembly
+        || a == typeof(MinionLib.Action.ActionModel).Assembly
+        || a.GetName().Name?.StartsWith("STS2-RitsuLib", StringComparison.Ordinal) == true);
 
     static readonly Assembly[] LeafAssemblies =
     {
@@ -71,6 +75,7 @@ public static class ClonePolicy
     /// </summary>
     public static bool ForceInit = false;    // 原型：先不主动初始化（RichTextUtil 等非界面类的静态初始化也会调 Godot 原生接口），只取已初始化的，晚初始化的记进 LateInit
     public static bool SafeToInitialize(Type t) => ForceInit &&
+        (t.Assembly == typeof(ClonePolicy).Assembly || t.Assembly == typeof(MegaCrit.Sts2.Core.Runs.RunManager).Assembly) &&
         !typeof(Godot.GodotObject).IsAssignableFrom(t) && !(t.Namespace ?? "").StartsWith("MegaCrit.Sts2.Core.Nodes") && !(t.Namespace ?? "").StartsWith("Godot");
 
     /// <summary>不进根的静态字段（快照自身的存放处）。</summary>

@@ -354,7 +354,7 @@ public sealed partial class Observation
                 case CalculatedGamble: n += discarded; break;
             }
             int handAfter = pcs.Hand.Cards.Count - 1 - discarded;
-            int cap = Math.Min(CardPile.MaxCardsInHand - handAfter, pcs.DrawPile.Cards.Count + pcs.DiscardPile.Cards.Count + discarded);
+            int cap = Math.Min(MaxHandSize(me) - handAfter, pcs.DrawPile.Cards.Count + pcs.DiscardPile.Cards.Count + discarded);
             return (int)Math.Max(0, Math.Min(n, cap));
         }
         catch { return 0; }

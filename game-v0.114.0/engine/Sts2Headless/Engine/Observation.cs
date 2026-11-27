@@ -98,13 +98,19 @@ public sealed partial class Observation
         var s = RunSession.State;
         var me = s.Players[0];
         int fmt = FormatOverride ?? FormatFor(me.Character);
-        V20 = fmt >= 20; V21 = fmt >= 21; V22 = fmt is 22 or 28 or 29; V23 = fmt is 23 or 24 or 25 or 26 or 27 or 28 or 29; V24 = fmt is 24 or 25 or 26 or 27 or 28 or 29; V25 = fmt is 25 or 26 or 27 or 28 or 29; V26 = fmt is 26 or 27 or 28 or 29; V27 = fmt is 27 or 28 or 29;
-        V29 = fmt >= 29;    // 格式 29（Format.cs FormatAll）：格式 28 的全部内容加本次修正
-        F113 = fmt is 25 or 26 or 27 or 28 or 29 || (fmt != 24 && !NoFix113);     // v0.113.0 的观测修正：格式 24 冻结，其余都打开（见 Format.cs）     // 格式 23 由 21 分出，不含 22；格式 24 含 23，格式 25 含 24（见 Format.cs）
+        V20 = fmt >= 20; V21 = fmt >= 21; V22 = fmt == 22 || fmt >= 28;
+        V23 = fmt >= 23; V24 = fmt >= 24; V25 = fmt >= 25; V26 = fmt >= 26; V27 = fmt >= 27;
+        V29 = fmt >= 29;
+        F113 = fmt >= 25 || (fmt != 24 && !NoFix113);
         bool inCombat = CombatManager.Instance.IsInProgress && me.PlayerCombatState != null;
         _bridgePool =!inCombat && d.Kind == DecisionKind.Event ? BridgePool(me) : null;
 
         int globTok = AddGlobal(s, me, d, inCombat);
+        foreach (string archKey in ShadowverseBridge.ActiveArchetypeKeys(s, me))
+        {
+            Begin(); _f[0] = 1;
+            Emit(null, TokenKind.Power, Vocab.Id(archKey), Zone.Ally, globTok, 0);
+        }
         // 生物、能力、充能球、战斗中的牌
         if (inCombat) AddCombat(me);
         else AddOutOfCombat(me);
@@ -223,6 +229,14 @@ public sealed partial class Observation
         if (V21) AddSilentStats(cs, me, playerTok);
         if (V22) AddStats22(cs, me, playerTok);
         if (V24) AddFoolStats(cs, me, playerTok);
+        if (ShadowverseBridge.TryGetCombatStats(cs, me, out float svEp, out float svSep, out float svUses,
+                out float svCombo, out float svAllies, out float svAllyHp, out float svAmulets, out float svCrests))
+        {
+            Begin();
+            _f[0] = 5; _f[1] = svEp; _f[2] = svSep; _f[3] = svUses; _f[4] = svCombo;
+            _f[5] = svAllies; _f[6] = svAllyHp; _f[7] = svAmulets; _f[8] = svCrests;
+            Emit(null, TokenKind.CombatStat, 0, Zone.Ally, playerTok, 0);
+        }
         for (int i = 0; i < pcs.OrbQueue.Orbs.Count; i++)
         {
             var orb = pcs.OrbQueue.Orbs[i];

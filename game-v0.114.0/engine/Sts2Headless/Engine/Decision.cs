@@ -41,6 +41,13 @@ public enum ActionKind
     PickRelic = 16,      // A=遗物
     SkipRelic = 17,
     MinigameCell = 18,   // F0=x，F1=y，F2=工具（0 小 1 大）
+    FuseCard = 19,       // A=手牌（融合 / 手牌右键）
+    EvolveCard = 20,     // A=手牌，B=进化后预览
+    SuperEvolveCard = 21,// A=手牌，B=超进化后预览
+    ClickAmulet = 22,    // A=护符球，B=源卡牌
+    RightClickRelic = 23,// A=遗物
+    RightClickPower = 24,// A=行动生物，B=目标，Key=能力，F0/F1/F2=层数/实例序号/行动者战斗 ID
+    RightClickPotion = 25,// A=药水
 }
 
 /// <summary>

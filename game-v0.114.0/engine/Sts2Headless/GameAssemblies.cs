@@ -15,10 +15,22 @@ public static class GameAssemblies
         Dir = Environment.GetEnvironmentVariable("STS2_GAME_DIR")
               ?? AppContext.GetData("Sts2GameDir") as string
               ?? throw new InvalidOperationException("未设置游戏程序集目录");
+        string[] searchDirs =
+        {
+            Dir,
+            Path.Combine(Dir, "mods", "STS2-RitsuLib", "compat", "0.114.0"),
+            Path.Combine(Dir, "mods", "STS2-RitsuLib", "shared"),
+            Path.Combine(Dir, "mods", "MinionLib"),
+            Path.Combine(Dir, "mods", "shadowversebydmod"),
+        };
         AssemblyLoadContext.Default.Resolving += (ctx, name) =>
         {
-            string path = Path.Combine(Dir, name.Name + ".dll");
-            return File.Exists(path) ? ctx.LoadFromAssemblyPath(path) : null;
+            foreach (string d in searchDirs)
+            {
+                string path = Path.Combine(d, name.Name + ".dll");
+                if (File.Exists(path)) return ctx.LoadFromAssemblyPath(path);
+            }
+            return null;
         };
     }
 }

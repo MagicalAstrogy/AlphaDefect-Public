@@ -42,19 +42,20 @@ public static class UiCallStubber
                         targets.Add(callee);   // 静态与实例方法都置空：实例来自 FakeUi 的假对象或根本拿不到
             }
         }
-        var prefix = new HarmonyMethod(typeof(UiCallStubber).GetMethod(nameof(SkipOriginal), BindingFlags.NonPublic | BindingFlags.Static));
+        var prefix = new HarmonyMethod(typeof(UiCallStubber).GetMethod(nameof(SkipOriginal), BindingFlags.NonPublic | BindingFlags.Static)) { priority = Priority.First };
         foreach (MethodBase m in targets)
         {
-            if (Harmony.GetPatchInfo(m) != null || Exclude.Contains(m)) continue;   // 已由 FakeScreens、FakeSingleton 等专门接管
+            if (Exclude.Contains(m) || (m.DeclaringType == typeof(MegaCrit.Sts2.Core.Nodes.Combat.NCreature) && m.Name == "get_Entity")) continue;
+            if (Harmony.GetPatchInfo(m) is { } pi && pi.Owners.Any(o => o.StartsWith("sts2headless.", StringComparison.Ordinal))) continue;   // 已由 FakeScreens、FakeSingleton 等专门接管
             Type ret = ((MethodInfo)m).ReturnType;
             if (FakeReturn.Contains(m))
             {
-                h.Patch(m, prefix: new HarmonyMethod(typeof(FakeValue<>).MakeGenericType(ret).GetMethod("Prefix")));
+                h.Patch(m, prefix: new HarmonyMethod(typeof(FakeValue<>).MakeGenericType(ret).GetMethod("Prefix")) { priority = Priority.First });
                 Stubbed.Add($"{m.DeclaringType!.Name}.{m.Name}（假对象）");
                 continue;
             }
             h.Patch(m, prefix: EmptyValue.CanProvide(ret)
-                ? new HarmonyMethod(typeof(EmptyValue<>).MakeGenericType(ret).GetMethod("Prefix"))
+                ? new HarmonyMethod(typeof(EmptyValue<>).MakeGenericType(ret).GetMethod("Prefix")) { priority = Priority.First }
                 : prefix);
             Stubbed.Add($"{m.DeclaringType!.Name}.{m.Name}");
         }

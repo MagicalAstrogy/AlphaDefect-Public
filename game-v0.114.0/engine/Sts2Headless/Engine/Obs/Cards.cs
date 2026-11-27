@@ -191,6 +191,12 @@ public sealed partial class Observation
                 Emit(null, TokenKind.Power, Vocab.Id("TINKER:RIDER." + ms.TinkerTimeRider.ToString().ToUpperInvariant()), zone, cardTok, 0);
             }
         }
+        foreach (var (svKey, f0, f2, f4, f5, f6) in ShadowverseBridge.GetCardModStates(c, inHand))
+        {
+            Begin();
+            _f[0] = f0; _f[2] = f2; _f[4] = f4; _f[5] = f5; _f[6] = f6;
+            Emit(null, TokenKind.Power, Vocab.Id(svKey), zone, cardTok, 0);
+        }
     }
 
     static readonly System.Reflection.FieldInfo? LocalMods = GameCompat.Field(typeof(MegaCrit.Sts2.Core.Entities.Cards.CardEnergyCost), "_localModifiers", "费用修正的有效期（CARDMOD:COST_*）");

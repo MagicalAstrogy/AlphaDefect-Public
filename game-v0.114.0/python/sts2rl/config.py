@@ -6,6 +6,8 @@ import dataclasses
 import json
 from dataclasses import dataclass, field
 
+from sts2env.protocol import format_for
+from .archetypes import default_archetype_plan, is_forestcraft, normalize_character
 from .model import ModelConfig
 
 
@@ -29,6 +31,21 @@ class TrainConfig:
     # 角色（2026-11-06 起可配，储君观测调研.md）：整局、战斗课程、评测、求解器导出都用它；卡池、遗物池、药水池按角色取（curriculum.CurriculumConfig.for_character）。
     # 储君的帧是观测格式 20（引擎按角色定），模型要 n_zones ≥ 19（已知牌堆顶的区域 16–18）
     character: str = "DEFECT"
+    # 卡牌体系四阶段防遗忘课程（ShadowverseByd 等支持 CardArchetypes 的角色，始终启用怀旧体系与完整牌池）：
+    # 1) 拓荒轮换期固定主攻 4 体系，评测胜率 >= archetype_rotate_winrate（0.70）后新解锁 1 体系、最早 1 体系移入已解锁旧池；
+    # 2) 有旧体系后采集按 (1 - archetype_review_prob)=80% 跑主攻 4 体系，20% 从已解锁池随机抽 4 个（必含 >=1 旧体系）防遗忘；
+    # 3) 快照绑定当局生成时的 4 体系；4) 全部体系达标一轮后进入全解锁随机 4 体系混训与评测，连续 archetype_mastery_streak 轮 >= 70% 算稳定掌握
+    rolling_archetypes: bool = False
+    active_archetypes: list = field(default_factory=list)
+    archetype_queue: list = field(default_factory=list)
+    nostalgic_cards: bool = True
+    full_card_pool: bool = True
+    archetype_review_prob: float = 0.20
+    archetype_rotate_winrate: float = 0.70
+    archetype_min_eval_runs: int = 32
+    archetype_min_versions: int = 1
+    archetype_mastery_streak: int = 3
+    stop_on_archetype_mastery: bool = False
     # 规模（租用机上按 calibrate.py 的结果设置）
     actors: int = 2                 # 采集进程数
     envs_per_actor: int = 6         # 每个采集进程管理的引擎进程数
@@ -107,6 +124,7 @@ class TrainConfig:
     # 3090 上用 B 导出的真实数据离线测：两项合起来每遍快约 1.5–1.7 倍。默认关，与原实现完全一样
     learner_fast: bool = False
     learner_compile: bool = False
+    learner_high_priority_stream: bool = False
     collate_workers: int = 1        # 学习时组批的线程数（2026-10-28，决策记录 158）：去掉主机同步后学习快了，单线程组批跟不上，主线程每批等约 1.2 秒
     target_kl: float = 0.02         # 一遍训练后近似 KL 超过 1.5 倍此值就停止本轮更新
     max_policy_lag: int = 3         # 轨迹的策略版本比当前落后超过这个数就丢弃
@@ -309,6 +327,7 @@ class TrainConfig:
     bridge_port: int = 0
     bridge_bind: str = ""
     bridge_token_file: str = ""
+    bridge_actor_weights_only: bool = False  # Dedicated collectors only need the live policy and actor-side auxiliary heads.
     snapshot_pool: int = 256        # 每个采集进程每个快照池保留最近多少份
     # 求解器筛选的 Boss 练习（2026-10-25 起，见 solver_pool.py）：本机用 Combat Solver 标注真实快照能不能赢，
     # 真实快照的 Boss 名额里 solver_share 改打“能赢”的局面，模型还没赢过的优先
@@ -558,26 +577,47 @@ class TrainConfig:
     seed: int = 0
     model: ModelConfig = field(default_factory=ModelConfig)
 
+    @classmethod
+    def for_character(cls, character: str) -> "TrainConfig":
+        cfg = cls(character=normalize_character(character))
+        if format_for(cfg.character) >= 20:
+            cfg.model.n_zones = 19
+        if is_forestcraft(cfg.character):
+            cfg.run_dir = "runs/forestcraft"
+            cfg.rolling_archetypes = cfg.stop_on_archetype_mastery = True
+            cfg.active_archetypes, cfg.archetype_queue, _ = default_archetype_plan(cfg.character)
+            cfg.model.vocab_size = 8192
+            cfg.nostalgic_cards = cfg.full_card_pool = True
+        return cfg
+
     @staticmethod
     def from_args(argv: list[str] | None = None) -> "TrainConfig":
         cfg = TrainConfig()
         p = argparse.ArgumentParser(description="战斗课程 + 整局 PPO（角色见 --character）")
         p.add_argument("--config", help="JSON 配置文件（命令行参数优先）")
+        def _arg_type(val):
+            if isinstance(val, (list, dict)):
+                return json.loads
+            return type(val)
+
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            p.add_argument("--" + f.name.replace("_", "-"), type=type(getattr(cfg, f.name)), default=None)
+            p.add_argument("--" + f.name.replace("_", "-"), type=_arg_type(getattr(cfg, f.name)), default=None)
         for f in dataclasses.fields(ModelConfig):
-            p.add_argument("--model-" + f.name.replace("_", "-"), type=type(getattr(cfg.model, f.name)), default=None)
+            p.add_argument("--model-" + f.name.replace("_", "-"), type=_arg_type(getattr(cfg.model, f.name)), default=None)
         a = p.parse_args(argv)
+        raw = {}
         if a.config:
-            raw = json.load(open(a.config, encoding="utf-8"))
-            for k, v in raw.items():
-                if k == "model":
-                    for mk, mv in v.items():
-                        setattr(cfg.model, mk, mv)
-                else:
-                    setattr(cfg, k, v)
+            with open(a.config, encoding="utf-8") as f:
+                raw = json.load(f)
+        cfg = TrainConfig.for_character(a.character or raw.get("character", cfg.character))
+        for k, v in raw.items():
+            if k == "model":
+                for mk, mv in v.items():
+                    setattr(cfg.model, mk, mv)
+            else:
+                setattr(cfg, k, v)
         for k, v in vars(a).items():
             if v is None or k == "config":
                 continue
@@ -585,10 +625,16 @@ class TrainConfig:
                 setattr(cfg.model, k[len("model_"):], v)
             else:
                 setattr(cfg, k, v)
+        cfg.character = normalize_character(cfg.character)
+        if is_forestcraft(cfg.character):
+            cfg.nostalgic_cards = cfg.full_card_pool = True
         return cfg
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
+
+    def run_env_count(self, n: int) -> int:
+        return min(n, max(int(n > 0 and self.run_fraction > 0), round(n * self.run_fraction)))
 
     def cut_flags(self, evaluating: bool = False) -> dict:
         """reset 请求里的两个截断开关（局面重复截断、跨回合无进展判输）；evaluating 时判输线用 eval_stall_turns（没给时同 stall_turns）。

@@ -17,10 +17,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
-from sts2env import VecEnv  # noqa: E402
+from sts2env import EngineError, VecEnv  # noqa: E402
+from sts2env.protocol import format_for  # noqa: E402
+from sts2rl.archetypes import FORESTCRAFT_INITIAL_4, is_forestcraft, normalize_character  # noqa: E402
 from sts2rl.catalog import Catalog  # noqa: E402
 from sts2rl.config import TrainConfig  # noqa: E402
-from sts2rl.curriculum import CombatCurriculum  # noqa: E402
+from sts2rl.curriculum import CombatCurriculum, CurriculumConfig  # noqa: E402
 from sts2rl.features import Ragged, collate_ragged  # noqa: E402
 from sts2rl.model import ModelConfig, PolicyValueNet  # noqa: E402
 
@@ -44,19 +46,24 @@ def engine_throughput(n_proc: int, seconds: float, cur: CombatCurriculum) -> flo
     rng = np.random.default_rng(0)
     with VecEnv(n_proc) as env:
         for i in range(n_proc):
-            env.send(i, {"op": "reset", "mode": "combat", "spec": cur.sample(0.6)})
+            env.send(i, {"op": "reset", "mode": "combat", "spec": cur.sample(0.6), "loop_cut": True, "stall_turns": 15})
+        ready = set()
         steps, t0 = 0, None
         while True:
             for i, o in env.recv_ready():
-                if t0 is None:
-                    t0 = time.time()
+                if isinstance(o, EngineError):
+                    raise o
+                ready.add(i)
+                if t0 is None and len(ready) == n_proc:
+                    t0 = time.monotonic() + 10.0
                 if o.done or o.stuck or o.num_actions == 0:
-                    env.send(i, {"op": "reset", "mode": "combat", "spec": cur.sample(0.6)})
+                    env.send(i, {"op": "reset", "mode": "combat", "spec": cur.sample(0.6), "loop_cut": True, "stall_turns": 15})
                 else:
-                    env.send_step(i, int(rng.integers(o.num_actions))); steps += 1
-            if t0 and time.time() - t0 > seconds:
+                    env.send_step(i, int(rng.integers(o.num_actions)))
+                    steps += int(t0 is not None and time.monotonic() >= t0)
+            if t0 and time.monotonic() - t0 > seconds:
                 break
-        dt = time.time() - t0
+        dt = time.monotonic() - t0
         while env.pending:
             env.recv_ready()
     return steps / dt
@@ -67,11 +74,12 @@ def sample_obs(n: int, cur: CombatCurriculum) -> list:
     with VecEnv(4) as env:
         obs = env.reset([{"mode": "combat", "spec": cur.sample(0.8)} for _ in range(4)])
         while len(out) < n:
-            out += [o for o in obs if not o.done]
-            nxt = env.step([None if o.done else int(rng.integers(o.num_actions)) for o in obs])
+            playable = [not o.done and not o.stuck and o.num_actions > 0 for o in obs]
+            out.extend(o for o, ok in zip(obs, playable) if ok)
+            nxt = env.step([int(rng.integers(o.num_actions)) if ok else None for o, ok in zip(obs, playable)])
             obs = [x if x is not None else o for x, o in zip(nxt, obs)]
             for i, o in enumerate(obs):
-                if o.done:
+                if o.done or o.stuck or o.num_actions <= 0:
                     obs[i] = env.envs[i].reset_combat(cur.sample(0.8))
     return out[:n]
 
@@ -119,23 +127,31 @@ def main():
     ap.add_argument("--seconds", type=float, default=12.0)
     ap.add_argument("--out", default="calibration.json")
     ap.add_argument("--quick", action="store_true", help="少测几个点")
+    ap.add_argument("--character", default="DEFECT", help="标定角色（如 FORESTCRAFT）")
     ap.add_argument("--model-d", type=int, default=128); ap.add_argument("--model-layers", type=int, default=2)
     a = ap.parse_args()
+    char_id = normalize_character(a.character)
+    rec = TrainConfig.for_character(char_id)
+    n_zones = rec.model.n_zones
     info = machine_info(); print("机器：", json.dumps(info, ensure_ascii=False), flush=True)
-    cur = CombatCurriculum(Catalog(), seed=7)
+    cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character(char_id), seed=7)
+    if is_forestcraft(char_id):
+        cur.set_archetypes(FORESTCRAFT_INITIAL_4)
     cpus = info["cpus"] or 4
-    report = {"machine": info, "engine": {}, "inference": {}, "learn": {}, "actor_python": {}}
+    report = {"machine": info, "character": char_id, "engine": {}, "inference": {}, "learn": {}, "actor_python": {}}
 
     # 1. 引擎吞吐随进程数
     points = sorted({1, max(1, cpus // 4), max(1, cpus // 2), max(1, (3 * cpus) // 4), max(1, cpus - 2)})
     if a.quick: points = sorted({1, max(1, cpus // 2), max(1, cpus - 2)})
+    if info["cuda"] and is_forestcraft(char_id):
+        points = [18, 28, 36]
     for n in points:
         report["engine"][n] = round(engine_throughput(n, a.seconds, cur))
         print(f"引擎 {n:3d} 进程：{report['engine'][n]:7,} 决策/秒", flush=True)
 
     # 2–4. 网络
     obs = sample_obs(4096, cur); rag = Ragged.from_obs(obs)
-    mc = ModelConfig(d=a.model_d, layers=a.model_layers)
+    mc = ModelConfig(d=a.model_d, layers=a.model_layers, n_zones=n_zones)
     for dev_name in (["cuda"] if info["cuda"] else []) + ["cpu"]:
         dev = torch.device(dev_name)
         torch.set_num_threads(max(1, cpus // 2) if dev_name == "cpu" else 4)
@@ -159,15 +175,14 @@ def main():
     engine_rate = report["engine"][best_n]
     cuda = info["cuda"]
     learn_key = max((k for k in report["learn"] if k.startswith("cuda" if cuda else "cpu")), key=lambda k: report["learn"][k])
-    learn_rate = report["learn"][learn_key] / TrainConfig().epochs
+    learn_rate = report["learn"][learn_key] / rec.epochs
     envs_per_actor = 16 if cuda else 8
     actors = max(1, math.ceil(best_n / envs_per_actor))
-    rec = TrainConfig()
     rec.actors, rec.envs_per_actor = actors, math.ceil(best_n / actors)
     rec.actor_device = "cuda" if cuda else "cpu"; rec.learner_device = "cuda" if cuda else "cpu"
     rec.minibatch = int(learn_key.split("@")[1]); rec.batch_steps = max(16384, rec.minibatch * 8)
     rec.learner_threads = 4 if cuda else max(2, cpus // 4)
-    rec.model.d, rec.model.layers = a.model_d, a.model_layers
+    rec.model.d, rec.model.layers, rec.model.n_zones = a.model_d, a.model_layers, n_zones
     report["recommended"] = rec.to_dict()
     report["projected_steps_per_s"] = round(min(engine_rate, learn_rate))
     report["bottleneck"] = "引擎（CPU 核数）" if engine_rate < learn_rate else "学习（显卡/CPU 训练）"

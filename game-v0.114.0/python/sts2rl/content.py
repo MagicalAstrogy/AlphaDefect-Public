@@ -42,6 +42,27 @@ def _features(e: dict) -> dict[str, float]:
         f[f"kw:{k}"] = 1.0
     for t in e.get("tags") or []:
         f[f"tag:{t}"] = 1.0
+    for rc in e.get("races") or []:
+        f[f"race:{rc}"] = 1.0
+    for ab in e.get("abilities") or []:
+        f[f"abil:{ab}"] = 1.0
+    for ar in e.get("archetypes") or []:
+        f[f"arch:{ar}"] = 1.0
+    if e.get("nostalgic"):
+        f["num:nostalgic"] = 1.0
+    if isinstance(e.get("super_evolve"), dict):
+        se = e["super_evolve"]
+        f["se:can"] = 1.0
+        if not e.get("cost_x") and isinstance(e.get("cost"), (int, float)) and e["cost"] >= 0 and isinstance(se.get("cost"), (int, float)) and se["cost"] >= 0 and se["cost"] != e["cost"]:
+            f["se:dcost"] = float(se["cost"] - e["cost"])
+        base_vars = e.get("vars") or {}
+        for name, v in (se.get("vars") or {}).items():
+            if isinstance(v, (int, float)):
+                b = base_vars.get(name)
+                if b is None:
+                    f[f"se:var+:{name}"] = _sq(v)
+                elif v != b:
+                    f[f"se:dvar:{name}"] = _sq(v) - _sq(b)
     if isinstance(e.get("cost"), (int, float)) and e["cost"] >= 0:
         f["num:cost"] = _sq(e["cost"])
     if e.get("cost_x"):

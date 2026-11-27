@@ -8,6 +8,7 @@ using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
 using MegaCrit.Sts2.Core.Rewards;
 using HarmonyLib;
+using shadowversebydmod.Scripts.CardArchetypes;
 
 namespace Sts2Headless;
 
@@ -60,11 +61,17 @@ public static class Catalog
             if (k.StartsWith("OPTION_")) yield return Vocab.Rest(StripLocSuffix(k)["OPTION_".Length..]);
         foreach (string k in LocKeys("card_reward_ui.json"))
             if (k.StartsWith("OPTION_")) yield return Vocab.Alt(StripLocSuffix(k)["OPTION_".Length..]);
-        foreach (Type t in typeof(Reward).Assembly.GetTypes().Where(t => t.IsSubclassOf(typeof(Reward)) && !t.IsAbstract))
-            yield return Vocab.Reward(t.Name);
+        foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            Type[] rtypes;
+            try { rtypes = asm.GetTypes(); } catch (ReflectionTypeLoadException ex) { rtypes = ex.Types.Where(x => x != null).ToArray()!; }
+            foreach (Type t in rtypes.Where(t => t != null && t.IsSubclassOf(typeof(Reward)) && !t.IsAbstract))
+                yield return Vocab.Reward(t.Name);
+        }
         foreach (string n in Enum.GetNames<MapPointType>()) yield return Vocab.MapNode(n);
         foreach (string n in Enum.GetNames<IntentType>()) yield return Vocab.Intent(n);
         yield return Vocab.ShopRemoval;
+        foreach (string k in ShadowverseBridge.AllExtraVocabKeys()) yield return k;
         foreach (var m in AllModels().OfType<MonsterModel>())
             foreach (string k in MoveKeys(m)) yield return k;
     }
@@ -93,9 +100,20 @@ public static class Catalog
 
     static IEnumerable<string> LocKeys(string file)
     {
-        string path = Path.Combine(VirtualFs.ResDir, "localization", "eng", file);
-        if (!File.Exists(path)) return Array.Empty<string>();
-        return JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path))!.Keys;
+        var dirs = new List<string> { Path.Combine(VirtualFs.ResDir, "localization", "eng") };
+        if (Directory.Exists(VirtualFs.ResDir))
+            foreach (string modDir in Directory.GetDirectories(VirtualFs.ResDir))
+            {
+                string sub = Path.Combine(modDir, "localization", "eng");
+                if (Directory.Exists(sub)) dirs.Add(sub);
+            }
+        foreach (string d in dirs)
+        {
+            string path = Path.Combine(d, file);
+            if (!File.Exists(path)) continue;
+            foreach (string k in JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path))!.Keys)
+                yield return k;
+        }
     }
 
     // ---------------------------------------------------------------- 属性与效果签名
@@ -115,6 +133,14 @@ public static class Catalog
             ["game_version"] = version,
             ["vocab_size"] = Vocab.Count,
             ["entities"] = entries,
+            ["archetype_supplements"] = new
+            {
+                target = CardArchetypePoolDefinition.TargetCardCount,
+                rarities = CardArchetypePoolDefinition.TargetRarityCounts.ToDictionary(k => k.Key.ToString(), k => k.Value),
+                minimum_types = CardArchetypePoolDefinition.MinimumTypeCounts.Select(k => new
+                    { rarity = k.Key.Rarity.ToString(), type = k.Key.Type.ToString(), count = k.Value }),
+                solo = (int)CardMultiplayerConstraint.SingleplayerOnly
+            },
         };
         File.WriteAllText(path, JsonSerializer.Serialize(doc, new JsonSerializerOptions { WriteIndented = false }));
     }
@@ -123,7 +149,17 @@ public static class Catalog
     {
         switch (m)
         {
+            case CardPoolModel pool when CardArchetypeCatalog.IsManagedPool(pool):
+                // Split-craft cards can have different memberships in their two pools.
+                e["card_archetypes"] = pool.AllCards.DistinctBy(c => c.Id).ToDictionary(c => c.Id.Entry,
+                    c => ShadowverseBridge.GetCardArchetypes(c, out _, pool));
+                break;
+            case CharacterModel character:
+                e["potion_pools"] = new[] { character.PotionPool, ModelDb.PotionPool<MegaCrit.Sts2.Core.Models.PotionPools.SharedPotionPool>() }
+                    .Select(pool => pool.Id.Entry).Distinct().ToList();
+                break;
             case CardModel c:
+                e["multiplayer_constraint"] = c.MultiplayerConstraint.ToString();
                 e["type"] = c.Type.ToString();
                 e["rarity"] = c.Rarity.ToString();
                 e["target"] = c.TargetType.ToString();
@@ -134,6 +170,35 @@ public static class Catalog
                 e["tags"] = c.Tags.Select(t => t.ToString()).ToList();
                 e["vars"] = c.DynamicVars.ToDictionary(kv => kv.Key, kv => (double)kv.Value.BaseValue);
                 try { e["pool"] = c.Pool?.Id.Entry; } catch { }
+                if (c is shadowversebydmod.Scripts.Cards.CardInterface.ShadowverseCard sv)
+                {
+                    e["races"] = sv.DisplayRaces.ToList();
+                    var abs = sv.Abilities.ToList();
+                    if (c is MinionLib.Component.Interfaces.IComponentsCardModel icm)
+                    {
+                        foreach (var comp in icm.Components)
+                            abs.Add("comp:" + comp.GetType().Name);
+                    }
+                    e["abilities"] = abs.Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToList();
+                    if (ShadowverseBridge.GetCardArchetypes(sv, out bool nostalgic) is { } archs)
+                    {
+                        e["archetypes"] = archs;
+                        if (nostalgic) e["nostalgic"] = true;
+                    }
+                    try
+                    {
+                        if (ShadowverseBridge.SuperEvolvedCopy(sv.ToMutable()) is { } se)
+                        {
+                            e["super_evolve"] = new Dictionary<string, object?>
+                            {
+                                ["cost"] = se.EnergyCost.CostsX ? -1 : se.EnergyCost.GetWithModifiers(CostModifiers.None),
+                                ["keywords"] = se.Keywords.Select(k => k.ToString()).OrderBy(k => k, StringComparer.Ordinal).ToList(),
+                                ["vars"] = se.DynamicVars.ToDictionary(kv => kv.Key, kv => (double)kv.Value.BaseValue),
+                            };
+                        }
+                    }
+                    catch { }
+                }
                 // 升级后的样子（决策记录 264）：复制一份可变实例再升级一次（同升级预览），记下升级后的费用、星费、关键字、数值变量；
                 // 不能升级或取不到时不写。玩家在游戏里随时能查看升级效果，是公开信息
                 e["max_upgrade"] = c.MaxUpgradeLevel;

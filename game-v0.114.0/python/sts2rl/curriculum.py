@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .archetypes import matches_archetypes, matching_snapshots, snapshot_archetypes
 from .catalog import Catalog
 
 # 各角色的初始牌组（游戏 CharacterModel.StartingDeck，v0.111.0）
@@ -28,6 +29,12 @@ STARTING_DECK = {
     "IRONCLAD": ["STRIKE_IRONCLAD"] * 5 + ["DEFEND_IRONCLAD"] * 4 + ["BASH"],
     # 亡灵契约师（Necrobinder.StartingDeck，v0.113.1 反编译源码核对）：打击 ×4、防御 ×4、护卫、出击
     "NECROBINDER": ["STRIKE_NECROBINDER"] * 4 + ["DEFEND_NECROBINDER"] * 4 + ["BODYGUARD", "UNLEASH"],
+    # 影之诗·妖精（ForestcraftCharacter.DefaultStartingDeck）：妖精攻击 ×5、妖精防御 ×5、虫虫警戒、水池边的良善妖精
+    "FORESTCRAFT": ["SHADOWVERSEBYDMOD_CARD_FOREST_ATTACK"] * 5 + ["SHADOWVERSEBYDMOD_CARD_FOREST_DEFENSE"] * 5
+    + ["SHADOWVERSEBYDMOD_CARD_BUG_ALERT", "SHADOWVERSEBYDMOD_CARD_GOOD_FAIRY_OF_THE_POND"],
+    "SHADOWVERSEBYDMOD_CHARACTER_FORESTCRAFT_CHARACTER": ["SHADOWVERSEBYDMOD_CARD_FOREST_ATTACK"] * 5
+    + ["SHADOWVERSEBYDMOD_CARD_FOREST_DEFENSE"] * 5
+    + ["SHADOWVERSEBYDMOD_CARD_BUG_ALERT", "SHADOWVERSEBYDMOD_CARD_GOOD_FAIRY_OF_THE_POND"],
 }
 
 
@@ -42,21 +49,121 @@ class CurriculumConfig:
     @staticmethod
     def for_character(character: str, ascension: int = 10) -> "CurriculumConfig":
         """按角色取卡池、遗物池、药水池（目录里的池名为 角色_CARD_POOL 等）；故障机器人与默认值相同。"""
+        if character.upper() in ("FORESTCRAFT", "SHADOWVERSEBYDMOD_CHARACTER_FORESTCRAFT_CHARACTER"):
+            canon = "SHADOWVERSEBYDMOD_CHARACTER_FORESTCRAFT_CHARACTER"
+            return CurriculumConfig(
+                canon,
+                ascension,
+                "FORESTCRAFT_CARD_POOL",
+                ("SHARED_RELIC_POOL", "FORESTCRAFT_RELIC_POOL"),
+                (),  # loaded from the character model in the catalog
+            )
         if character not in STARTING_DECK:
             raise ValueError(f"没有 {character} 的初始牌组（curriculum.STARTING_DECK）")
         return CurriculumConfig(character, ascension, f"{character}_CARD_POOL", ("SHARED_RELIC_POOL", f"{character}_RELIC_POOL"),
                                 ("SHARED_POTION_POOL", f"{character}_POTION_POOL"))
 
 
+def _pool_shuffle(ids, seed, character, active, solo):
+    # RunRngSet and CardArchetypeSelection.CreateStableRandom (single player net ID 1).
+    from xxhash import xxh64_intdigest
+    if seed.startswith("old"):
+        units = seed[3:].encode("utf-16-le")
+        a = b = 352654597
+        for i in range(0, len(units), 4):
+            a = ((33 * a) ^ int.from_bytes(units[i:i + 2], "little")) & 0xffffffff
+            if i + 2 < len(units):
+                b = ((33 * b) ^ int.from_bytes(units[i + 2:i + 4], "little")) & 0xffffffff
+        seed_hash = (a + b * 1566083941) & 0xffffffff
+    else:
+        seed_hash = xxh64_intdigest(seed.encode())
+    def string_bytes(value):
+        return value.encode("utf-16-le") + bytes([255])
+    data = (seed_hash.to_bytes(8, "little") + (1).to_bytes(8, "little")
+            + string_bytes(character) + string_bytes("random-card-pool")
+            + (1).to_bytes(4, "little") + solo.to_bytes(4, "little")
+            + b"".join(string_bytes(name) for name in sorted(active)))
+    state = 2166136261
+    for byte in data:
+        state = ((state ^ byte) * 16777619) & 0xffffffff
+    state = state or 0x9e3779b9
+    for i in range(len(ids) - 1, 0, -1):
+        state ^= (state << 13) & 0xffffffff
+        state ^= state >> 17
+        state ^= (state << 5) & 0xffffffff
+        j = state % (i + 1)
+        ids[i], ids[j] = ids[j], ids[i]
+
+
 class CombatCurriculum:
     def __init__(self, catalog: Catalog, cfg: CurriculumConfig | None = None, seed: int = 0):
+        self.catalog = catalog
         self.cfg = cfg or CurriculumConfig()
         self.rng = np.random.default_rng(seed)
         c = self.cfg
-        self.cards = {r: catalog.card_pool(c.pool, (r,)) for r in ("Common", "Uncommon", "Rare")}
+        self.all_cards = {r: catalog.card_pool(c.pool, (r,)) for r in ("Common", "Uncommon", "Rare")}
+        self.cards = {r: list(v) for r, v in self.all_cards.items()}
+        self.active_archetypes: list[str] | None = None
+        self.nostalgic_cards: bool = True
+        self._managed_pool = c.character == "SHADOWVERSEBYDMOD_CHARACTER_FORESTCRAFT_CHARACTER"
+        self._pool_entries = {cid: catalog.entities["CARD." + cid] for cids in self.all_cards.values() for cid in cids}
+        if self._managed_pool:
+            from .archetypes import FORESTCRAFT_INITIAL_4
+            self.set_archetypes(FORESTCRAFT_INITIAL_4)
         self.relics = {r: catalog.relic_pool(c.relic_pools, (r,)) for r in ("Common", "Uncommon", "Rare", "Shop")}
-        self.potions = catalog.potion_pool(c.potion_pools, ("Common", "Uncommon", "Rare"))
+        self.potions = catalog.potion_pool(catalog.entities.get("CHARACTER." + c.character, {}).get("potion_pools", c.potion_pools), ("Common", "Uncommon", "Rare"))
         self.counter = 0
+
+    def cards_for(self, active, nostalgic_cards=None, *, seed="COMBAT") -> dict[str, list[str]]:
+        """Resolve the full single-player run pool, including the seed-specific supplement."""
+        if not self._managed_pool:
+            return self.all_cards
+        active = active or self.active_archetypes
+        if len(set(active)) != 4:
+            raise ValueError("Forestcraft requires four distinct archetypes")
+        entries = self._pool_entries
+        rules = self.catalog.archetype_supplements
+        selected = {"common", *active}
+        membership = self.catalog.entities["CARD_POOL." + self.cfg.pool]["card_archetypes"]
+        base = [cid for cid in entries if selected.intersection(membership[cid])]
+        candidates = sorted(cid for cid in entries if membership[cid] and not selected.intersection(membership[cid]))
+        _pool_shuffle(candidates, seed, self.cfg.character, active, rules["solo"])
+        def fill(rarity, count, card_type=None):
+            def matches(cid):
+                return entries[cid]["rarity"] == rarity and (card_type is None or entries[cid]["type"] == card_type)
+            need = count - sum(matches(cid) for cid in base)
+            if need > 0:
+                added = [cid for cid in candidates if matches(cid)][:need]
+                base.extend(added)
+                taken = set(added)
+                candidates[:] = [cid for cid in candidates if cid not in taken]
+        for required in rules["minimum_types"]:
+            fill(required["rarity"], required["count"], required["type"])
+        for rarity, count in rules["rarities"].items():
+            fill(rarity, count)
+        counts = {rarity: sum(entries[c]["rarity"] == rarity for c in base) for rarity in rules["rarities"]}
+        while len(base) < rules["target"] and candidates:
+            cid = min(candidates, key=lambda c: counts[entries[c]["rarity"]] - rules["rarities"][entries[c]["rarity"]])
+            candidates.remove(cid)
+            base.append(cid)
+            counts[entries[cid]["rarity"]] += 1
+        return {rarity: sorted(c for c in base if entries[c]["rarity"] == rarity) for rarity in self.all_cards}
+
+    def _synthetic_seed(self, prefix):
+        self.counter += 1
+        return f"{prefix}{self.counter}_{int(self.rng.integers(1 << 30))}"
+
+    def set_archetypes(self, active: list[str] | tuple[str, ...] | None, nostalgic_cards: bool = True) -> None:
+        """设置默认启用的 4 个体系（默认包含怀旧卡）。"""
+        self.active_archetypes = list(active) if active else None
+        self.nostalgic_cards = bool(nostalgic_cards)
+        self.cards = self.cards_for(self.active_archetypes, self.nostalgic_cards)
+
+    def _with_arch(self, spec: dict, archetypes: list[str] | tuple[str, ...] | None = None) -> dict:
+        chosen = list(archetypes) if archetypes else (list(self.active_archetypes) if self.active_archetypes else None)
+        if chosen:
+            spec["archetypes"] = chosen
+        return spec
 
     # Boss 名额里各幕的比例。6 : 3 : 1 → 第 2,866 版起 8 : 1.5 : 0.5（第一幕是卡点，后两幕用估计牌组一场未胜）
     # → 第 8,360 版起 5 : 4.5 : 0.5：第一幕 Boss 胜率已到约八成，第二幕 Boss 成了新卡点，且有了整局里的真实牌组可练
@@ -68,7 +175,8 @@ class CombatCurriculum:
     def sample(self, progress: float, boss_fraction: float = 0.0, pools: "SnapshotPools | None" = None,
                real_share: float = 0.0, real_fractions=(0.0, 0.0, 0.0), probe_share: float = 0.0, elite_shares=(0.0, 0.0, 0.0),
                solver=None, solver_share: float = 0.0, mix_fraction: float = 0.0, mix_elite_share: float = 0.0,
-               second_share: float = 0.0, chain_share: float = 0.0) -> dict:
+               second_share: float = 0.0, chain_share: float = 0.0,
+               archetypes: list[str] | tuple[str, ...] | None = None) -> dict:
         """progress ∈ [0, 1]：0 只打第一幕普通怪、初始牌组；1 覆盖三幕全部遭遇、成型牌组。
         boss_fraction：按这个比例改打 Boss（spec 带 slot="boss"，不计入进度调节）；池里有这一幕的真实快照时，按 real_share 改用快照
         （一个数对三幕都适用，也可按幕给三个数），
@@ -85,25 +193,31 @@ class CombatCurriculum:
         几个比例都为 0 时随机数序列与以前相同（评测的固定战斗不变）。"""
         if boss_fraction > 0 and self.rng.random() < boss_fraction:
             act = int(self.rng.choice(3, p=getattr(self, "boss_act_probs", self.BOSS_ACT_PROBS)))
-            if act == 2 and second_share > 0 and pools is not None and pools.boss2 and self.rng.random() < second_share:
-                return self._real(pools.boss2, "boss", weight_key=lambda e: ("b2", e["encounter"]))
+            if act == 2 and second_share > 0 and pools is not None:
+                seconds = matching_snapshots(pools.boss2, archetypes)
+                if seconds and self.rng.random() < second_share:
+                    return self._real(seconds, "boss", weight_key=lambda e: ("b2", e["encounter"]))
             rs = real_share[act] if isinstance(real_share, (list, tuple)) else real_share
             if pools is not None and pools.boss[act] and self.rng.random() < rs:
                 if solver is not None and self.rng.random() < solver_share:
                     self.counter += 1
-                    spec = solver.sample(act, self.rng, self.counter)
+                    spec = solver.sample(act, self.rng, self.counter, archetypes=archetypes)
                     if spec is not None:
                         return spec
-                if pools.probe[act] and self.rng.random() < probe_share:
+                bosses = matching_snapshots(pools.boss[act], archetypes)
+                if not bosses:
+                    return self._boss(act, archetypes=archetypes)
+                probes = matching_snapshots(pools.probe[act], archetypes)
+                if probes and self.rng.random() < probe_share:
                     # 中途快照没有对应的 Boss 战：从这一幕最近打过的 Boss 里随机挑一个
-                    boss = pools.boss[act][int(self.rng.integers(len(pools.boss[act])))]
-                    return self._real(pools.probe[act], "boss", encounter=boss["encounter"])
+                    boss = bosses[int(self.rng.integers(len(bosses)))]
+                    return self._real(probes, "boss", encounter=boss["encounter"])
                 if act == 2 and chain_share > 0:
-                    firsts = [e for e in pools.boss[2] if e.get("next")]
+                    firsts = [e for e in bosses if e.get("next")]
                     if firsts and self.rng.random() < chain_share:
                         return self._real(firsts, "boss", weight_key=lambda e: ("chain", e["encounter"], e["next"]), chain=True)
-                return self._real(pools.boss[act], "boss")
-            return self._boss(act)
+                return self._real(bosses, "boss")
+            return self._boss(act, archetypes=archetypes)
         if sum(real_fractions) + mix_fraction > 0:
             u, pick = self.rng.random() * (1 - boss_fraction), None
             for act, f in enumerate(real_fractions):
@@ -113,27 +227,29 @@ class CombatCurriculum:
                 u -= f
             if pick is not None:
                 for act in dict.fromkeys((pick, 1)):
-                    spec = self._fight(pools, act, elite_shares[act])
+                    spec = self._fight(pools, act, elite_shares[act], archetypes)
                     if spec is not None:
                         return spec
-                return self._mix(mix_elite_share)
+                return self._mix(mix_elite_share, archetypes=archetypes)
             if u < mix_fraction:
-                return self._mix(mix_elite_share)
+                return self._mix(mix_elite_share, archetypes=archetypes)
         r, p = self.rng, float(np.clip(progress, 0, 1))
         act = int(r.choice(3, p=self._act_probs(p)))
         enc = str(r.choice(["weak", "regular", "elite", "boss"], p=self._enc_probs(p, act)))
+        seed = self._synthetic_seed("C") if self._managed_pool else None
+        cards_by_rarity = self.cards_for(archetypes, seed=seed) if self._managed_pool else self.cards
         # 牌组成长：约等于到该幕为止拿到的卡数
         n_added = int(r.integers(0, 1 + round(p * (4 + 6 * act))))
         deck = [{"id": cid, "upgrades": 0} for cid in STARTING_DECK[self.cfg.character]]
         if self.cfg.ascension >= 5:   # 进阶 5（AscendersBane）起初始牌组带一张不可移除的诅咒
             deck.append({"id": "ASCENDERS_BANE", "upgrades": 0})
         for _ in range(int(r.integers(0, 1 + round(p * (1 + 2 * act))))):   # 删去基础牌
-            basics = [i for i, d in enumerate(deck) if d["id"].startswith(("STRIKE_", "DEFEND_"))]   # 诅咒不可删
+            basics = [i for i, d in enumerate(deck) if d["id"].startswith(("STRIKE_", "DEFEND_")) or d["id"].endswith(("_ATTACK", "_DEFENSE"))]   # 诅咒不可删
             if len(basics) > 4:
                 deck.pop(int(r.choice(basics)))
         for _ in range(n_added):
             rarity = str(r.choice(["Common", "Uncommon", "Rare"], p=[0.55, 0.35, 0.10]))
-            deck.append({"id": str(r.choice(self.cards[rarity])), "upgrades": 0})
+            deck.append({"id": str(r.choice(cards_by_rarity[rarity])), "upgrades": 0})
         up_prob = p * (0.15 + 0.2 * act)
         for d in deck:
             if r.random() < up_prob:
@@ -146,12 +262,11 @@ class CombatCurriculum:
                 relics.append(str(r.choice(self.relics[rarity])))
         potions = [str(x) for x in r.choice(self.potions, size=int(r.integers(0, 1 + round(p * 3))))]
         hp_frac = float(r.uniform(0.45, 1.0)) if p > 0 else 1.0
-        self.counter += 1
-        return {
-            "character": self.cfg.character, "ascension": self.cfg.ascension, "seed": f"C{self.counter}_{int(r.integers(1 << 30))}",
+        return self._with_arch({
+            "character": self.cfg.character, "ascension": self.cfg.ascension, "seed": seed or self._synthetic_seed("C"),
             "act": act, "encounter": enc, "deck": deck, "relics": sorted(set(relics)), "potions": potions,
             "hp_fraction": hp_frac,
-        }
+        }, archetypes=archetypes)
 
     # 按学习潜力选题（决策记录 226）：p̂ 的经验分位（第 122,056 版在 2,100 个第三幕第一个 Boss 快照上，价值头估值经逻辑函数换成 p̂，
     # tools/health/p_calib.py），按价值估计在池里的排序分位查表
@@ -214,63 +329,77 @@ class CombatCurriculum:
                 spec["_pv"] = e["v"]      # 快照入池时的价值估计（决策记录 226），不发给引擎，练习结束与输赢一起记下
         if slot == "boss" and e.get("view") is not None:
             spec["_view"] = e["view"]
-        return spec
+        # 快照绑定当局体系：优先还原该快照录制时的 4 体系列表，轮换体系后旧快照仍按原体系重打陪练
+        return self._with_arch(spec, archetypes=e.get("archetypes"))
 
-    def chain_problem(self, problems: list, weights: np.ndarray) -> dict:
+    def chain_problem(self, problems: list, weights: np.ndarray, archetypes=None) -> dict | None:
         """第三幕双 Boss 专项（决策记录 287）：按题目权重抽一题连打，每场换新种子。"""
+        if archetypes:
+            indices = [i for i, entry in enumerate(problems) if matches_archetypes(entry.get("archetypes"), archetypes)]
+            if not indices:
+                return None
+            if len(indices) != len(problems):
+                problems = [problems[i] for i in indices]
+                weights = weights[indices]
+                weights = weights / weights.sum()
         e = problems[int(self.rng.choice(len(problems), p=weights))]
         self.counter += 1
         spec = {"character": self.cfg.character, "ascension": self.cfg.ascension, "seed": f"P{self.counter}_{int(self.rng.integers(1 << 30))}",
                 "act": 2, "encounter": e["encounter"], "room": "Boss", "player_snapshot": e["snap"], "slot": "boss",
                 "next_encounter": e["next"], "_pid": e.get("id")}
-        return spec
+        return self._with_arch(spec, archetypes=e.get("archetypes"))
 
-    def _boss(self, act: int) -> dict:
+    def _boss(self, act: int, archetypes: list[str] | tuple[str, ...] | None = None) -> dict:
         """幕末 Boss：牌组按“打到这一幕结尾”的正常规模配（估计值：第一幕约拿 5–9 张牌、1–3 个遗物，后面每幕再多 6–7 张、2–3 个），
         与进度无关。按进度配的牌组在进度 0.3 时最多只多 1 张牌，远弱于整局里真打到 Boss 时的牌组。"""
-        deck, relics, potions = self._act_end_deck(act)
-        self.counter += 1
-        return {
-            "character": self.cfg.character, "ascension": self.cfg.ascension, "seed": f"C{self.counter}_{int(self.rng.integers(1 << 30))}",
+        seed = self._synthetic_seed("C") if self._managed_pool else None
+        deck, relics, potions = self._act_end_deck(act, archetypes=archetypes, seed=seed)
+        return self._with_arch({
+            "character": self.cfg.character, "ascension": self.cfg.ascension, "seed": seed or self._synthetic_seed("C"),
             "act": act, "encounter": "boss", "deck": deck, "relics": relics, "potions": potions,
             "hp_fraction": float(self.rng.uniform(0.5, 1.0)), "room": "Boss", "slot": "boss",
-        }
+        }, archetypes=archetypes)
 
     # 随机构筑各幕的比例
     MIX_ACT_PROBS = (0.4, 0.4, 0.2)
 
-    def _mix(self, elite_share: float) -> dict:
+    def _mix(self, elite_share: float, archetypes: list[str] | tuple[str, ...] | None = None) -> dict:
         """随机构筑：幕末规模的随机牌组（同 _boss）打这一幕的普通战或精英战。真实快照里只有模型自己抓的牌，这一类让它练到别的牌。"""
         act = int(self.rng.choice(3, p=self.MIX_ACT_PROBS))
         enc = "elite" if self.rng.random() < elite_share else "regular"
-        deck, relics, potions = self._act_end_deck(act)
-        self.counter += 1
-        return {
-            "character": self.cfg.character, "ascension": self.cfg.ascension, "seed": f"M{self.counter}_{int(self.rng.integers(1 << 30))}",
+        seed = self._synthetic_seed("M") if self._managed_pool else None
+        deck, relics, potions = self._act_end_deck(act, archetypes=archetypes, seed=seed)
+        return self._with_arch({
+            "character": self.cfg.character, "ascension": self.cfg.ascension, "seed": seed or self._synthetic_seed("M"),
             "act": act, "encounter": enc, "deck": deck, "relics": relics, "potions": potions,
             "hp_fraction": float(self.rng.uniform(0.5, 1.0)), "room": "Elite" if enc == "elite" else "Monster", "slot": "mix",
-        }
+        }, archetypes=archetypes)
 
-    def _fight(self, pools: "SnapshotPools | None", act: int, elite_share: float) -> dict | None:
+    def _fight(self, pools: "SnapshotPools | None", act: int, elite_share: float, archetypes=None) -> dict | None:
         """这一幕的真实快照重打当时那场普通战或精英战；池还空着时返回 None。"""
-        if pools is None or not (pools.monster[act] or pools.elite[act]):
+        if pools is None:
             return None
-        elite = bool(pools.elite[act]) and (not pools.monster[act] or self.rng.random() < elite_share)
-        return self._real(pools.elite[act] if elite else pools.monster[act], f"act{act + 1}")
+        monsters = matching_snapshots(pools.monster[act], archetypes)
+        elites = matching_snapshots(pools.elite[act], archetypes)
+        if not (monsters or elites):
+            return None
+        elite = bool(elites) and (not monsters or self.rng.random() < elite_share)
+        return self._real(elites if elite else monsters, f"act{act + 1}")
 
-    def _act_end_deck(self, act: int) -> tuple[list, list, list]:
+    def _act_end_deck(self, act: int, archetypes: list[str] | tuple[str, ...] | None = None, seed=None) -> tuple[list, list, list]:
         """打到这一幕结尾的正常规模：牌组、遗物、药水。"""
         r = self.rng
+        cards_by_rarity = self.cards_for(archetypes, seed=seed) if self._managed_pool else self.cards
         deck = [{"id": cid, "upgrades": 0} for cid in STARTING_DECK[self.cfg.character]]
         if self.cfg.ascension >= 5:
             deck.append({"id": "ASCENDERS_BANE", "upgrades": 0})
         for _ in range(int(r.integers(0, 2 + act))):     # 删牌：商店、事件
-            basics = [i for i, d in enumerate(deck) if d["id"].startswith(("STRIKE_", "DEFEND_"))]
+            basics = [i for i, d in enumerate(deck) if d["id"].startswith(("STRIKE_", "DEFEND_")) or d["id"].endswith(("_ATTACK", "_DEFENSE"))]
             if len(basics) > 4:
                 deck.pop(int(r.choice(basics)))
         for _ in range(int(r.integers(5 + 6 * act, 10 + 7 * act))):
             rarity = str(r.choice(["Common", "Uncommon", "Rare"], p=[0.55, 0.35, 0.10]))
-            deck.append({"id": str(r.choice(self.cards[rarity])), "upgrades": 0})
+            deck.append({"id": str(r.choice(cards_by_rarity[rarity])), "upgrades": 0})
         for d in deck:                                    # 升级：休息处锻造、事件
             if r.random() < 0.15 + 0.2 * act:
                 d["upgrades"] = 1
@@ -306,8 +435,12 @@ class SnapshotPools:
         self.elite = [deque(maxlen=size) for _ in range(3)]
         self.boss2 = deque(maxlen=size)      # 第三幕第二个 Boss 战前（同时也在 boss[2] 里）
 
-    def add(self, combat: dict, snap: str, view=None, second: bool = False, next_encounter: str | None = None, prev_encounter: str | None = None) -> dict:
+    def add(self, combat: dict, snap: str, view=None, second: bool = False, next_encounter: str | None = None,
+            prev_encounter: str | None = None, archetypes: list[str] | None = None) -> dict:
         e = {"act": combat["act"], "encounter": combat["encounter"], "room": combat["room"], "snap": snap, "view": view}
+        recorded = snapshot_archetypes(snap, archetypes)
+        if recorded:
+            e["archetypes"] = recorded
         if next_encounter:      # 第三幕第一个 Boss：紧接着的第二个 Boss（连打练习用，决策记录 187）
             e["next"] = next_encounter
         if prev_encounter:      # 第二个 Boss：本幕已经打赢的第一个（观测头部 16，决策记录 194）
@@ -323,6 +456,16 @@ class SnapshotPools:
             self.elite[combat["act"]].append(e)
         return e
 
-    def add_probe(self, act: int, snap: str, view) -> None:
+    def add_probe(self, act: int, snap: str, view, archetypes: list[str] | None = None) -> None:
         if act < 3:
-            self.probe[act].append({"act": act, "encounter": None, "room": "Boss", "snap": snap, "view": view})
+            e = {"act": act, "encounter": None, "room": "Boss", "snap": snap, "view": view}
+            recorded = snapshot_archetypes(snap, archetypes)
+            if recorded:
+                e["archetypes"] = recorded
+            self.probe[act].append(e)
+
+    def clear(self) -> None:
+        for group in (self.boss, self.probe, self.monster, self.elite):
+            for dq in group:
+                dq.clear()
+        self.boss2.clear()

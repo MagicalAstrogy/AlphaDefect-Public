@@ -10,7 +10,8 @@ Cli.Run(args);
 
 static class Cli
 {
-    static readonly string[] Chars = { "IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER", "FOOL" };   // v0.113.0 加了第六个角色 FOOL
+    static readonly string[] BaseChars = { "IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER", "FOOL" };   // v0.113.0 加了第六个角色 FOOL
+    static string[] Chars => BaseChars.Append(ShadowverseBridge.ForestcraftId).ToArray();
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static void Run(string[] args)

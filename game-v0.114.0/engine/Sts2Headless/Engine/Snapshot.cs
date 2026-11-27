@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using shadowversebydmod.Scripts.CardArchetypes;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
@@ -80,7 +82,20 @@ public static class Snapshot
         var sp = me.ToSerializable();
         sp.Rng = null!; sp.Odds = null!; sp.RelicGrabBag = null!; sp.UnlockState = null!;
         sp.DiscoveredCards = new(); sp.DiscoveredEnemies = new(); sp.DiscoveredEpochs = new(); sp.DiscoveredPotions = new(); sp.DiscoveredRelics = new();
-        return JsonSerializer.Serialize(sp, JsonSerializationUtility.Options);
+        var pool = ShadowverseBridge.CapturePool(RunSession.State, me);
+        if (pool == null) return JsonSerializer.Serialize(sp, JsonSerializationUtility.Options);
+        var node = JsonSerializer.SerializeToNode(sp, JsonSerializationUtility.Options)!.AsObject();
+        node["archetype_run_data"] = JsonSerializer.SerializeToNode(pool);
+        return node.ToJsonString();
+    }
+
+    internal static CardArchetypePlayerRunData? ArchetypeData(string? json)
+    {
+        if (json == null) return null;
+        using var doc = JsonDocument.Parse(json);
+        return doc.RootElement.TryGetProperty("archetype_run_data", out var pool)
+            ? pool.Deserialize<CardArchetypePlayerRunData>() ?? throw new InvalidDataException("Empty archetype data")
+            : null;
     }
 
     /// <summary>
@@ -121,5 +136,6 @@ public static class Snapshot
         sp.Odds = me.PlayerOdds.ToSerializable();
         sp.RelicGrabBag = me.RelicGrabBag.ToSerializable();
         me.SyncWithSerializedPlayer(sp);
+        if (ArchetypeData(json) is { } pool) ShadowverseBridge.RestorePool(RunSession.State, me, pool);
     }
 }

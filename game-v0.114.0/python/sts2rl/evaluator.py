@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import gzip
+import hashlib
 import json
 import multiprocessing as mp
 import os
@@ -37,6 +38,7 @@ import torch
 from sts2env import EngineError, VecEnv
 from sts2env.protocol import ActionKind, DecisionKind, TokenKind
 
+from .archetypes import PHASE_ALL_UNLOCKED, _atomic_write_json, evaluation_seeds, load_archetype_state, maybe_rotate_archetypes, sample_eval_archetypes
 from .greedy import merged_argmax
 from .actor import DECK_BINS, MODE_COMBAT, MODE_RUN, ancient_offer, cand_name, card_offer, choice_key, deck_bin, explore_choice, is_macro, load_weights, relic_offer, relic_skip_detail, skipped_free
 from .catalog import Catalog
@@ -150,7 +152,7 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
     torch.set_num_threads(1)
     alive = _Alive(stop_event, os.getppid())
     net = PolicyValueNet(cfg.model).eval()
-    snapshot = str((Path("/dev/shm") if Path("/dev/shm").exists() else run_dir) / f"sts2rl_eval_{os.getpid()}.pt")
+    snapshot = str(run_dir / ".eval_snapshot.pt") if cfg.rolling_archetypes else str((Path("/dev/shm") if Path("/dev/shm").exists() else run_dir) / f"sts2rl_eval_{os.getpid()}.pt")
     ctx = mp.get_context("spawn")
     tasks = ctx.Queue()
     counters = {"run": ctx.Value("i", 0), "combat": ctx.Value("i", 0), "exam": ctx.Value("i", 0)}
@@ -165,18 +167,75 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
         try:
-            os.unlink(snapshot)
+            if not (run_dir / ".eval_pending.json").exists():
+                os.unlink(snapshot)
         except OSError:
             pass
+
+
+def _eval_journal(path):
+    """Keep complete rows and repair an interrupted append before writing again."""
+    versions, last = set(), None
+    if path.exists():
+        with path.open("rb+") as f:
+            while line := f.readline():
+                if not line.endswith(b"\n"):
+                    f.truncate(f.tell() - len(line))
+                    break
+                last = json.loads(line)
+                versions.add(last["version"])
+    return versions, last
+
+
+def _weight_hash(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _finish_round(cfg, run_dir, rec, snapshot, logged, stop_event):
+    event = maybe_rotate_archetypes(run_dir, cfg, rec)
+    mastered = event and event["event"] == "all_unlocked_mastered"
+    if mastered:
+        dest = run_dir / "mastered.pt"
+        digest = rec["snapshot_sha256"]
+        if not dest.exists() or _weight_hash(dest) != digest:
+            if _weight_hash(snapshot) != digest:
+                raise ValueError("Evaluated weights do not match the mastery record")
+            tmp = dest.with_suffix(".pt.tmp")
+            shutil.copyfile(snapshot, tmp)
+            os.replace(tmp, dest)
+    if rec["version"] not in logged:
+        with (run_dir / "eval.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        logged.add(rec["version"])
+    if mastered and cfg.stop_on_archetype_mastery:
+        stop_event.set()
 
 
 def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters) -> None:
     version = -1
     last = 0.0
     cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character(cfg.character), seed=4242)        # 只建一次：每次新建会让 128 场都是同一场
+    logged, tail = _eval_journal(run_dir / "eval.jsonl")
+    journal_path = run_dir / ".eval_pending.json"
+    if cfg.rolling_archetypes:
+        if tail:
+            _finish_round(cfg, run_dir, tail, snapshot, logged, alive.stop_event)
+        if journal_path.exists():
+            _finish_round(cfg, run_dir, json.loads(journal_path.read_text()), snapshot, logged, alive.stop_event)
+            journal_path.unlink()
+        if alive.is_set():
+            return
+    init_st, _ = load_archetype_state(run_dir)
+    init_focus = list((init_st or {}).get("focus") or (init_st or {}).get("active") or cfg.active_archetypes or [])
+    if init_focus:
+        cur.set_archetypes(init_focus, nostalgic_cards=True)
+    arch_epoch = (init_st or {}).get("epoch")
+    arch_phase = (init_st or {}).get("phase")
     combat_specs = [cur.sample(0.5) for _ in range(cfg.eval_combats)]
-    eval_seeds = list(cfg.eval_seeds) if cfg.eval_seeds else [f"EVAL{k:03d}" for k in range(cfg.eval_runs)]
-    done_versions = {r.get("version") for r in _read_jsonl(run_dir / "eval.jsonl")}   # 续训后不重复评测同一版本
+    done_versions = logged.copy()   # 续训后不重复评测同一版本
     # 固定考卷（tools/exam_build.py 生成 exam.json，2026-10-26 起）：每 exam_every 版用贪心把冻结的 Boss 局面各打一遍，结果写 exam.jsonl
     exam = (_read_json(run_dir / "exam.json") or {}).get("items") or []
     last_exam = max((r.get("version", -10**9) for r in _read_jsonl(run_dir / "exam.jsonl")), default=-10**9)
@@ -194,10 +253,33 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
             continue
         version = v
         done_versions.add(v)
-        torch.save(net.state_dict(), snapshot)       # 工作进程从快照载入，一轮评测里所有对局用同一个版本
+        cur_st, _ = load_archetype_state(run_dir)
+        eval_ep = (cur_st or {}).get("epoch")
+        eval_seeds = evaluation_seeds(cfg, cur_st)
+        if cur_st:
+            per_seed_archs, eval_phase = sample_eval_archetypes(cur_st, len(eval_seeds), v)
+            eval_focus = list(cur_st.get("focus") or cur_st.get("active") or [])
+        elif cfg.active_archetypes:
+            eval_focus = list(cfg.active_archetypes)
+            per_seed_archs, eval_phase = [list(eval_focus) for _ in eval_seeds], "static"
+        else:
+            eval_focus, per_seed_archs, eval_phase = [], [[] for _ in eval_seeds], "none"
+
+        if eval_phase == PHASE_ALL_UNLOCKED and cfg.eval_combats > 0:
+            arch_epoch, arch_phase = eval_ep, eval_phase
+            cb_archs, _ = sample_eval_archetypes(cur_st, cfg.eval_combats, v + 100000)
+            cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character(cfg.character), seed=4242 + v)
+            combat_specs = [cur.sample(0.5, archetypes=cb_archs[j]) for j in range(cfg.eval_combats)]
+        elif eval_focus and (eval_ep != arch_epoch or eval_phase != arch_phase):
+            arch_epoch, arch_phase = eval_ep, eval_phase
+            cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character(cfg.character), seed=4242 + int(eval_ep or 0))
+            cur.set_archetypes(eval_focus, nostalgic_cards=True)
+            combat_specs = [cur.sample(0.5) for _ in range(cfg.eval_combats)]
+        torch.save(net.state_dict(), snapshot + ".tmp")
+        os.replace(snapshot + ".tmp", snapshot)
         last = time.time()
         status = _read_json(run_dir / "status.json")
-        prog = Progress(run_dir / "eval_progress.json", {"version": v, "start": last, "runs": cfg.eval_runs, "combats": len(combat_specs)})
+        prog = Progress(run_dir / "eval_progress.json", {"version": v, "start": last, "runs": len(eval_seeds), "combats": len(combat_specs)})
         for c in counters.values():
             with c.get_lock():
                 c.value = 0
@@ -205,8 +287,9 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
         manual_gold = cfg.manual_gold_start is not None and v >= cfg.manual_gold_start + cfg.manual_gold_span
         lc = cfg.cut_flags(evaluating=True)     # 局面重复截断、跨回合无进展判输（判输线用 eval_stall_turns）
         for k, seed in enumerate(eval_seeds):
+            arch_kw = {"archetypes": per_seed_archs[k]} if per_seed_archs[k] else {}
             tasks.put(({"mode": "run", "character": cfg.character, "ascension": 10, "seed": seed, "snapshots": True, "tag": k,
-                       "route_summary": cfg.route_summary, **({"auto_gold": False} if manual_gold else {}), **lc}, MODE_RUN, "run"))
+                       "route_summary": cfg.route_summary, **({"auto_gold": False} if manual_gold else {}), **lc, **arch_kw}, MODE_RUN, "run"))
         for s in combat_specs:
             tasks.put(({"mode": "combat", "spec": s, **lc}, MODE_COMBAT, "combat"))
         do_exam = bool(exam) and cfg.exam_every > 0 and v - last_exam >= cfg.exam_every
@@ -272,8 +355,10 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
             "floors": floors,
             "pos": [run_pos(r) for r in runs],
             # 逐种子的输赢（第 k 个字符为种子表里第 k 个种子这一局：1 赢、0 输、- 没打完），不同版本可以按种子配对（决策记录 198）
-            "res": "".join("1" if by_seed[k]["win"] else "0" if k in by_seed else "-" for k in range(len(eval_seeds))) if by_seed else None,
-            "seed_set": _seed_set(cfg, eval_seeds),
+            "res": "".join(("1" if by_seed[k]["win"] else "0") if k in by_seed else "-" for k in range(len(eval_seeds))) if by_seed else None,
+            "seed_set": _seed_set(cfg, eval_seeds, ("mix10" if eval_phase == PHASE_ALL_UNLOCKED else eval_ep) if cfg.rolling_archetypes and eval_phase != "none" else None),
+            **({"archetype_phase": eval_phase, "archetype_epoch": eval_ep,
+                "archetypes": "random4_of_10" if eval_phase == PHASE_ALL_UNLOCKED else eval_focus} if eval_phase != "none" else {}),
             # 2026-10-29 局数 192 → 384：多出来的 EVAL192–383 以前没测过、更难，前 192 个种子另记一份，与以前的评测前后可比
             **({"first192": {"runs": len(f192), "win_rate": float(np.mean([r["win"] for r in f192])), "floor_mean": float(np.mean([r["floor"] for r in f192])),
                              "reach_act2": float(np.mean([r["act"] >= 1 or r["win"] for r in f192])),
@@ -295,8 +380,16 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
             "route": merge_route(r.get("route") for r in runs),
         }
         prev = _recent_rates(run_dir / "eval.jsonl", rec["runs"], cfg.eval_high_window, rec["seed_set"])
-        with open(run_dir / "eval.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if cfg.rolling_archetypes:
+            rec.update(expected_runs=len(eval_seeds), eval_cursor=(cur_st or {}).get("eval_cursor", 0),
+                       archetype_results=[{k: r[k] for k in ("tag", "seed", "archetypes", "win", "finished")}
+                                          for r in sorted(runs, key=lambda r: r["tag"])])
+            if eval_phase == PHASE_ALL_UNLOCKED:
+                rec["snapshot_sha256"] = _weight_hash(snapshot)
+            _atomic_write_json(journal_path, rec)
+        _finish_round(cfg, run_dir, rec, snapshot, logged, alive.stop_event)
+        if cfg.rolling_archetypes:
+            journal_path.unlink()
         _archive_best(run_dir, snapshot, rec, cfg.best_keep)
         try:
             _archive_high(run_dir, snapshot, rec, prev, cfg.eval_high_margin, cfg.eval_high_keep)
@@ -327,11 +420,11 @@ def _keep_runs(d: Path, snapshot: str, version: int, seeds: list, runs: list[dic
             old.unlink(missing_ok=True)
 
 
-def _seed_set(cfg, eval_seeds: list) -> str:
-    """这一轮评测的种子口径：EVAL000…、384 个分层 RT 种子（决策记录 198），或种子池（remote_eval.py 按池名设 eval_seed_set，决策记录 240）。"""
-    if not cfg.eval_seeds:
-        return "EVAL"
-    return getattr(cfg, "eval_seed_set", None) or f"{len(eval_seeds)} 个分层 RT 种子"
+def _seed_set(cfg, eval_seeds: list, arch_epoch: int | None = None) -> str:
+    """这一轮评测的种子口径：EVAL000…、384 个分层 RT 种子（决策记录 198），或种子池（remote_eval.py 按池名设 eval_seed_set，决策记录 240）。
+    开启体系滚动课程时附加 @arch<轮次>，使 best/ 与近期均线按当前 4 体系轮次独立归档比较。"""
+    base = "EVAL" if not cfg.eval_seeds else (getattr(cfg, "eval_seed_set", None) or f"{len(eval_seeds)} 个分层 RT 种子")
+    return f"{base}@arch{arch_epoch}" if arch_epoch is not None else base
 
 
 def _recent_rates(path: Path, runs: int, window: int, seed_set: str | None = None) -> list[float]:
@@ -704,7 +797,8 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
                     print(f"卡住记录写入失败：{e}", flush=True)
             hp0, mhp = start_hp.pop(i)
             last.pop(i, None)
-            out.append({"kind": kind_of[i], "win": bool(o.victory) and not stuck, "floor": int(o.floor), "act": int(o.act),
+            out.append({"kind": kind_of[i], "seed": seed_of[i], "archetypes": req_full[i].get("archetypes", []),
+                        "finished": bool(getattr(o, "done", False)) and not stuck, "win": bool(o.victory) and not stuck, "floor": int(o.floor), "act": int(o.act),
                         "stuck": stuck, "hp_delta": (o.hp - hp0) / mhp, "combats": combats.pop(i, []), "choices": dict(choices.pop(i, {})),
                         "cards": card_counts(offers.pop(i, {})), "ancient": card_counts(ancients.pop(i, {})), "relic": relic_counts(relics.pop(i, {})), "relic_skips": relic_skips.pop(i, []), "route": routes.pop(i).result() if i in routes else [],
                         "tag": tag_of.pop(i, None), **({"boss3": boss3.pop(i)} if i in boss3 else {}), **boss_snaps.pop(i, {}),

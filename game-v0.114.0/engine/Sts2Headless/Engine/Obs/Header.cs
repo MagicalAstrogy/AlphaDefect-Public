@@ -32,13 +32,13 @@ public sealed partial class Observation
         Header[10] = me.Gold; Header[11] = inCombat ? 1 : 0; Header[12] = UiFlows.CombatsWon; Header[13] = run.Steps;
         Header[14] = Vocab.Missing.Count; Header[15] = d.Kind == DecisionKind.Stuck ? 1 : 0;
         // 版本 16 有效抽牌（第十一份外部评审，决策记录 204）：26 现在出牌途中的抽牌会不会被放行（游戏的 Hook.ShouldDraw，fromHandDraw = false：
-        // 小提琴在自己回合中途禁止一切抽牌、禁止抽牌的能力等；战斗外为 1）；27 手牌空位（CardPile.MaxCardsInHand 减当前手牌数，战斗外为 0）。
+        // 小提琴在自己回合中途禁止一切抽牌、禁止抽牌的能力等；战斗外为 1）；27 手牌空位（MaxHandSize(me) 减当前手牌数，战斗外为 0）。
         // 卡面的抽牌数照旧在卡牌数值里：实际能抽几张 = 卡面 × 26，且不超过 27（另受抽牌堆加弃牌堆的张数限制）
         Header[26] = 1; Header[27] = 0;
         if (inCombat && me.PlayerCombatState is { } pcsD)
         {
             try { Header[26] = MegaCrit.Sts2.Core.Hooks.Hook.ShouldDraw(me.Creature.CombatState!, me, false, out _) ? 1 : 0; } catch { }
-            Header[27] = Math.Max(0, CardPile.MaxCardsInHand - pcsD.Hand.Cards.Count);
+            Header[27] = Math.Max(0, MaxHandSize(me) - pcsD.Hand.Cards.Count);
         }
         // 版本 17（第十五份外部评审，决策记录 209）：28 已经在商店删过几次牌（游戏记在玩家的 ExtraFields.CardShopRemovalsUsed，离店后也在），
         // 29 下一次在商店删牌的价格（游戏的 MerchantCardRemovalEntry：基础价 + 涨价 × 已删次数，再过商店的改价，会员卡、信使等；店外按同样的改价算）
@@ -85,10 +85,10 @@ public sealed partial class Observation
                 // 格式 29（G08、G22）：百年积木在敌方回合抽的 3 张；侵略在回合开始前从弃牌堆拿的攻击牌；黑暗之拥、金纸在回合末（弃完手牌之后）为虚无消耗补抽的牌
                 if (V29) pre += HeaderPre29(me, pcsN, ccs, flush);
                 // v0.113.0 修正（F113）：敌方回合里敌人往手里塞的牌（螨虫的毒素、机甲骑士的灼伤，见 HandAdds），手牌满了进弃牌堆
-                int shoved = F113 ? Math.Min(HandShoved, Math.Max(0, CardPile.MaxCardsInHand - stay - back)) : 0;
-                pre = Math.Min(pre, Math.Max(0, CardPile.MaxCardsInHand - stay - back - shoved));     // 手牌满了塞不进去（进弃牌堆）
+                int shoved = F113 ? Math.Min(HandShoved, Math.Max(0, MaxHandSize(me) - stay - back)) : 0;
+                pre = Math.Min(pre, Math.Max(0, MaxHandSize(me) - stay - back - shoved));     // 手牌满了塞不进去（进弃牌堆）
                 Header[32] = stay + back + shoved + pre;
-                Header[33] = Math.Max(0, Math.Min(Header[31], CardPile.MaxCardsInHand - Header[32]));
+                Header[33] = Math.Max(0, Math.Min(Header[31], MaxHandSize(me) - Header[32]));
             }
             catch { }
         }

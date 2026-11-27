@@ -453,7 +453,7 @@ public sealed partial class Observation
             if (me.Creature.HasPower<NoEnergyGainPower>()) en = 0;
             if (me.Creature.HasPower<NoDrawPower>()) cards = 0;
             int handAfter = pcs.Hand.Cards.Count + handDelta;
-            cards = Math.Min(cards, Math.Max(0, CardPile.MaxCardsInHand - handAfter));
+            cards = Math.Min(cards, Math.Max(0, MaxHandSize(me) - handAfter));
             return (en, cards);
         }
         catch { return (0, 0); }

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import selectors
+import shutil
 import struct
 import subprocess
 from pathlib import Path
@@ -12,8 +13,11 @@ from typing import Any, Sequence
 from .protocol import Obs, parse
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_DLL = REPO / "engine" / "Sts2Headless" / "bin" / "Release" / "net9.0" / "Sts2Headless.dll"
-DOTNET = Path.home() / ".dotnet" / "dotnet"
+DEFAULT_DLL = Path(os.environ.get("STS2_DLL", REPO / "engine" / "Sts2Headless" / "bin" / "Release" / "net9.0" / "Sts2Headless.dll"))
+_HOME_DOTNET = Path.home() / ".dotnet" / "dotnet"
+DOTNET = Path(os.environ["STS2_DOTNET"]) if "STS2_DOTNET" in os.environ else (_HOME_DOTNET if _HOME_DOTNET.exists() else Path(shutil.which("dotnet") or "dotnet"))
+_BUNDLED_GAME_DIR = REPO / "game" / "v0.114.0"
+DEFAULT_GAME_DIR = _BUNDLED_GAME_DIR if _BUNDLED_GAME_DIR.exists() else (Path.home() / ".local" / "share" / "sls2" / "game" / "v0.114.0")
 # Rust 引擎（rust-engine/，`sts2-serve frames` 与 C# 的 serve 同协议）；租用机上放 musl 静态版，用 STS2_RUST_BIN 指定
 RUST_BIN = Path(os.environ.get("STS2_RUST_BIN", REPO / "rust-engine" / "target" / "release" / "sts2-serve"))
 ENGINES = ("csharp", "rust")
@@ -38,7 +42,10 @@ class _Process:
         else:
             cmd = [str(DOTNET), str(dll), "serve"]
             env = dict(os.environ, DOTNET_ROOT=str(DOTNET.parent), DOTNET_CLI_TELEMETRY_OPTOUT="1",
-                       DOTNET_TieredPGO="1")
+                       DOTNET_TieredPGO="1", DOTNET_EnableWriteXorExecute="0")
+            env.setdefault("STS2_GAME_DIR", str(DEFAULT_GAME_DIR))
+            env.setdefault("STS2_VOCAB", str(REPO / "engine" / "catalog" / "vocab.txt"))
+            env.setdefault("STS2_NO_DOWNSIDE_RELICS", str(REPO / "engine" / "catalog" / "no_downside_relics.txt"))
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env, bufsize=0)
 
     def send(self, req: dict) -> None:
@@ -84,9 +91,9 @@ class Sts2Env:
         self._proc = _Process(dll, log, self.engine)
         self.labels = labels
 
-    def reset_run(self, character: str, ascension: int, seed: str, snapshots: bool = False) -> Obs:
+    def reset_run(self, character: str, ascension: int, seed: str, snapshots: bool = False, **extra: Any) -> Obs:
         self._proc.send({"op": "reset", "mode": "run", "character": character, "ascension": ascension,
-                         "seed": seed, "labels": self.labels, "snapshots": snapshots})
+                         "seed": seed, "labels": self.labels, "snapshots": snapshots, **extra})
         return parse(self._proc.recv())
 
     def reset_combat(self, spec: dict) -> Obs:

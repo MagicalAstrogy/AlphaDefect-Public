@@ -24,11 +24,15 @@ public static class HeadlessRun
     /// </summary>
     public static int BonusHp;
 
+    /// <summary>本局指定启用的卡牌体系（reset 带 "archetypes" 时设置，null 则走游戏默认按种子抽取 4 个体系）。</summary>
+    public static IReadOnlyList<string>? SelectedArchetypes;
+
     /// <summary>建立一局（到 Launch 为止，不进入第一幕）：全解锁、无修改器，模式按 Mode（默认标准模式）。</summary>
     public static async Task CreateRun(string characterId, int ascension, string seed)
     {
+        ShadowverseBridge.ResetBeforeNewRun();
         if (Mode == GameMode.Dread) ascension = 10;
-        CharacterModel character = ModelDb.AllCharacters.First(c => c.Id.Entry == characterId);
+        CharacterModel character = ShadowverseBridge.ResolveCharacter(characterId);
         // 同游戏 StartRunLobby.BeginRunLocally：64 位哈希（XxHash64）原样传给 Rng(ulong, string)。
         // 原来先转 (uint) 截掉了高 32 位，等于换了个种子，第一幕约一半与实机不同（2026-10-31 实机对照，决策记录 227）
         var actRng = new Rng(StringHelper.GetDeterministicHashCode(seed), "act_selection");
@@ -36,6 +40,7 @@ public static class HeadlessRun
         var player = Player.CreateForNewRun(character, UnlockState.all, 1uL);
         var state = RunState.CreateForNewRun(new[] { player }, acts.Select(a => a.ToMutable()).ToList(),
             Array.Empty<ModifierModel>(), Mode, isCustom: false, ascension, seed);   // v0.113.0 加了 isCustom（选角色界面的普通局传 false）
+        ShadowverseBridge.ApplyRunArchetypes(state, player, SelectedArchetypes);
         RunManager.Instance.SetUpNewSingleplayer(state, shouldSave: false);
         await RunManager.Instance.FinalizeStartingRelics();
         if (BonusHp != 0)

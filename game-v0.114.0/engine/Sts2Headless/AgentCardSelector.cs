@@ -13,8 +13,9 @@ namespace Sts2Headless;
 public sealed record SelectInfo(string? PromptTable, string? PromptKey, string Method, MegaCrit.Sts2.Core.Models.EnchantmentModel? Enchantment,
     MegaCrit.Sts2.Core.Models.AbstractModel? Source = null);
 
-public sealed class PendingCardChoice(IReadOnlyList<CardModel> options, int min, int max, bool cancelable, SelectInfo? info = null)
+public sealed class PendingCardChoice(IReadOnlyList<CardModel> options, int min, int max, bool cancelable, SelectInfo? info = null, CardModel? fusionSource = null)
 {
+    public CardModel? FusionSource { get; } = fusionSource;
     public SelectInfo? Info { get; } = info;
     public IReadOnlyList<CardModel> Options { get; } = options;
     public int Min { get; } = min;
@@ -31,6 +32,7 @@ public sealed class PendingCardChoice(IReadOnlyList<CardModel> options, int min,
 /// </summary>
 public sealed class AgentCardSelector : ICardSelector
 {
+    internal CardModel? DispatchingFusion { get; set; }
     public PendingCardChoice? Pending { get; private set; }
 
     /// <summary>下一次选择的最少张数覆盖（FromChooseACardScreen 的 canSkip），用后即清。</summary>
@@ -52,7 +54,11 @@ public sealed class AgentCardSelector : ICardSelector
     {
         var list = options.ToList();
         if (NextMinSelect is { } min) { minSelect = Math.Min(min, list.Count); NextMinSelect = null; }
-        var p = new PendingCardChoice(list, minSelect, maxSelect, NextCancelable, NextInfo);
+        // Queued right-click actions can run after dispatch returns. FromHand
+        // carries the exact source, including when the hand has a single material.
+        var fusion = NextInfo?.PromptKey == ShadowverseBridge.FusionPromptKey
+            ? NextInfo.Source as CardModel ?? DispatchingFusion : null;
+        var p = new PendingCardChoice(list, minSelect, maxSelect, NextCancelable, NextInfo, fusion);
         NextCancelable = false; NextInfo = null;
         Pending = p;
         try { return await p.Tcs.Task; }

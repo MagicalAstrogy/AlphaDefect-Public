@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import multiprocessing as mp
 import os
@@ -24,6 +25,7 @@ from sts2env.protocol import FORMAT_VERSION, DecisionKind, TokenKind, Zone, form
 import threading
 
 from .actor import DECK_BINS, MODE_COMBAT, MODE_RUN, deck_bin, merge_counts, run_actor
+from .archetypes import ensure_archetype_state, load_archetype_state, normalize_character, state_path
 from .evaluator import run_evaluator
 from .resources import start_sampler
 from .solver_pool import LabelStats
@@ -42,12 +44,20 @@ from . import winprob_online as wpo
 VOCAB_N_LEGACY = 1873
 
 
-def publish(net, path: Path, version: int, progress: float, shaping: float = 0.0, extra: dict | None = None) -> None:
+def publish(net, path: Path, version: int, progress: float, shaping: float = 0.0, extra: dict | None = None,
+            *, actor_weights_only: bool = False) -> bytes | None:
     """extra：随权重一起发给采集进程的其他内容（胜率势能的模型与系数，决策记录 189）。"""
     tmp = path.with_suffix(".tmp")
-    torch.save({"version": version, "progress": progress, "shaping": shaping,
-                "state": {k: v.detach().cpu() for k, v in net.state_dict().items()}, **(extra or {})}, tmp)
+    blob = {"version": version, "progress": progress, "shaping": shaping,
+            "state": {k: v.detach().cpu() for k, v in net.state_dict().items()}, **(extra or {})}
+    torch.save(blob, tmp)
     os.replace(tmp, path)
+    if actor_weights_only:
+        blob.pop("ema_state", None)
+        wire = io.BytesIO()
+        torch.save(blob, wire)
+        return wire.getvalue()
+    return None
 
 
 def gae(values: np.ndarray, rewards: np.ndarray, gamma: float, lam: float, cut: np.ndarray | None = None, boot: float = 0.0,
@@ -627,6 +637,7 @@ def phi_holdout(net, items: list[dict], device) -> list[list]:
 
 def main(argv=None):
     cfg = TrainConfig.from_args(argv)
+    cfg.character = normalize_character(cfg.character)
     if cfg.value_probe and (cfg.value_probe_every < 1 or cfg.value_probe_grad_every < 1 or cfg.value_probe_samples < 1
                             or not 0 <= cfg.value_probe_episode_frac <= 1 or cfg.value_probe_max_gb <= 0):
         raise SystemExit("价值诊断的频率、样本数、空间上限须为正，整局抽样比例须在 [0,1]")
@@ -637,9 +648,18 @@ def main(argv=None):
     # kill（SIGTERM）时走 finally：通知采集进程退出并保存检查点
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     run_dir = Path(cfg.run_dir); run_dir.mkdir(parents=True, exist_ok=True)
+    arch_init = ensure_archetype_state(run_dir, cfg)
     (run_dir / "config.json").write_text(json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    if arch_init is not None:
+        print(f"卡牌体系课程（阶段={arch_init.get('phase')}）：主攻 4 体系 {arch_init.get('focus')}，"
+              f"已解锁旧池 {arch_init.get('retired')}，待解锁队列 {arch_init.get('locked')}，"
+              f"复习局比例 {arch_init.get('review_prob', 0.2):.0%}，轮换胜率阈值 {arch_init['rotate_winrate']:.0%}（怀旧+完整牌池常开）", flush=True)
     torch.manual_seed(cfg.seed); torch.set_num_threads(cfg.learner_threads); use_tf32()
     device = torch.device(cfg.learner_device)
+    if cfg.learner_high_priority_stream and device.type == "cuda":
+        learner_stream = torch.cuda.Stream(device=device, priority=-1)
+        torch.cuda.set_stream(learner_stream)
+        print(f"PPO CUDA stream priority {learner_stream.priority}", flush=True)
     net = PolicyValueNet(cfg.model).to(device)
     net.fast = cfg.learner_fast and device.type == "cuda"
     # PPO 小批循环里的前向（learner_compile 时编译；参数与 net 共用，存检查点、牌组打分仍走 net）
@@ -961,7 +981,8 @@ def main(argv=None):
     hl_ratio = None
     if cfg.model.value_hl:
         print(f"分类价值头：第 {version} 版换用比例 {float(net.hl_beta):.3f}（第 {cfg.hl_start} 版起，均方误差之比不超过 {cfg.hl_gate} 时每版加 1/{cfg.hl_ramp}）", flush=True)
-    publish(net, weights_path, version, progress, shaping(), pub_extra())
+    actor_weights_only = bool(cfg.bridge_port and cfg.bridge_actor_weights_only)
+    wire = publish(net, weights_path, version, progress, shaping(), pub_extra(), actor_weights_only=actor_weights_only)
 
     ctx = mp.get_context("spawn")
     # 反压：队列按“约 1.5 批”的轨迹数设上限（战斗平均约 16 步）；学习跟不上时采集进程阻塞，而不是产生过旧的数据
@@ -982,8 +1003,10 @@ def main(argv=None):
         from .bridge import BridgeServer, load_token
         if feeder is None:
             feeder = Feeder(out_q, q_items)
-        bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), feeder.buf.put, weights_path)
-        bridge.set_version(version)
+        bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), feeder.buf.put, weights_path,
+                              archetype_path=state_path(run_dir) if cfg.rolling_archetypes else None)
+        bridge.set_version(version, wire)
+        del wire
         print(f"双机协同：在 {cfg.bridge_bind}:{cfg.bridge_port} 等远程采集机", flush=True)
     sampler_stop = threading.Event(); start_sampler(run_dir, sampler_stop)
     from .value_probe import LearnerProbe
@@ -1012,7 +1035,7 @@ def main(argv=None):
     got_any = False
     card_acc = {"cards": [], "ancient": []}
     try:
-        while total_steps < cfg.total_steps:
+        while total_steps < cfg.total_steps and not stop.is_set():
             # ---- 收集
             # 按步判断过旧：只把用太旧权重做出的那几步排除在学习之外，整局照常保留（优势按整局算）。
             # 以前按开局版本整局丢弃，打得越深的局越容易被丢，学不到 Boss 和后几幕。
@@ -1034,13 +1057,17 @@ def main(argv=None):
             cur: dict[str, list[float]] = {}
             phi_fresh = []      # 这一批新到的打分标签：训练打分头之前先打一次分，看它在没见过的局面上的区分能力
             t_collect = time.time()
-            while n_steps < cfg.batch_steps:
+            last_item = time.monotonic()
+            while n_steps < cfg.batch_steps and not stop.is_set():
                 # 刚启动时引擎要一起初始化（v0.111.0 起 192 个引擎同时启动要 60 多秒），收到第一条轨迹之前多等一会
                 wait = 60 if got_any else 600
                 try:
-                    kind, rank, item = (feeder or out_q).get(timeout=wait)
+                    kind, rank, item = (feeder or out_q).get(timeout=1.0)
                 except queue.Empty:
-                    raise RuntimeError(f"{wait} 秒没有收到轨迹，采集进程可能已退出")
+                    if not stop.is_set() and time.monotonic() - last_item >= wait:
+                        raise RuntimeError(f"{wait} 秒没有收到轨迹，采集进程可能已退出")
+                    continue
+                last_item = time.monotonic()
                 got_any = True
                 if kind == "error":
                     raise RuntimeError(f"采集进程 {rank} 出错：\n{item}")
@@ -1090,6 +1117,8 @@ def main(argv=None):
                     dropped += 1
                     continue
                 trajs.append(item); n_steps += k
+            if stop.is_set():
+                break
             t_collect = time.time() - t_collect; t_prep = time.time()
             if grp_acc.get("mm", 0.0) > 0:     # 这一版放行的组估出的最优系数，滑动平均进下一版用
                 group_c = 0.9 * group_c + 0.1 * float(np.clip(grp_acc["am"] / grp_acc["mm"], 0.0, 1.0))
@@ -1552,9 +1581,10 @@ def main(argv=None):
                     for k, v in net.state_dict().items():
                         if k in ema:
                             ema[k].lerp_(v.detach().float(), 1.0 - cfg.ema_decay)
-            publish(net, weights_path, version, progress, shaping(), pub_extra())
+            wire = publish(net, weights_path, version, progress, shaping(), pub_extra(), actor_weights_only=actor_weights_only)
             if bridge is not None:
-                bridge.set_version(version)
+                bridge.set_version(version, wire)
+                del wire
 
             # ---- 记录
             now = time.time(); sps = steps_since / (now - t_last); t_last, steps_since = now, 0
@@ -1667,14 +1697,24 @@ def main(argv=None):
                    "t_collect": round(t_collect, 2), "t_learn": round(t_learn, 2), "t_prep": round(t_prep, 2), "t_ppo": round(t_ppo, 2), "t_mb_wait": round(timing.get("wait", 0.0), 2), "epochs": epochs_done, **{k: round(v, 4) for k, v in stats.items()}}
             if flush_cards:
                 card_acc = {"cards": [], "ancient": []}
+            arch_cur, _ = load_archetype_state(run_dir)
+            if arch_cur and (arch_cur.get("focus") or arch_cur.get("active")):
+                rec["archetype_phase"] = arch_cur.get("phase", "frontier")
+                rec["archetype_epoch"] = arch_cur.get("epoch", 0)
+                rec["archetypes"] = arch_cur.get("focus") or arch_cur.get("active")
             log.write(json.dumps(rec, ensure_ascii=False) + "\n"); log.flush()
             (run_dir / "status.json").write_text(json.dumps({
                 "time": now, "started_at": started_at, "version": version, "total_steps": total_steps, "sps": round(sps),
                 "progress": progress, "pid": os.getpid(), "actors": cfg.actors, "envs_per_actor": cfg.envs_per_actor,
+                "character": cfg.character,
+                **({"archetype_phase": arch_cur.get("phase", "frontier"), "archetype_epoch": arch_cur.get("epoch", 0),
+                    "archetypes": arch_cur.get("focus") or arch_cur.get("active"), "archetype_retired": arch_cur.get("retired"),
+                    "archetype_locked": arch_cur.get("locked"), "mastery_streak": arch_cur.get("mastery_streak", 0),
+                    "mastered": arch_cur.get("mastered", False)} if arch_cur and (arch_cur.get("focus") or arch_cur.get("active")) else {}),
                 "learner_device": cfg.learner_device, "actor_device": cfg.actor_device, "model": cfg.to_dict()["model"]}, ensure_ascii=False), encoding="utf-8")
             if version % cfg.log_every == 0:
                 print(" ".join(f"{k}={v}" for k, v in rec.items() if k not in ("run_floors", "run_choices", "run_deaths", "run_bosses", "phi_fresh", "run_ancient", "run_cards", "run_fresh_kind",
-                                                                            "explore_td", "explore_runs", "lag_split", "rank_lag", "cur", "macro_eff", "macro_diag", "boss_deck", "health")), flush=True)
+                                                                            "explore_td", "explore_runs", "lag_split", "rank_lag", "cur", "macro_eff", "macro_diag", "boss_deck", "health", "archetypes")), flush=True)
             if version % cfg.save_every == 0:
                 save_checkpoint(ckpt, net, opt, cfg, version, progress, total_steps, phi_steps, vocab_n, ck_extra())
     finally:

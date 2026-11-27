@@ -1,0 +1,299 @@
+[
+  {
+    "case": "moelle_after_victory",
+    "reset": {
+      "op": "reset",
+      "mode": "combat",
+      "spec": {
+        "character": "SHADOWVERSEBYDMOD_CHARACTER_FORESTCRAFT_CHARACTER",
+        "ascension": 10,
+        "seed": "M97_99190532",
+        "act": 0,
+        "encounter": "elite",
+        "deck": [
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_ATTACK",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_ATTACK",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_ATTACK",
+            "upgrades": 1
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_ATTACK",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_DEFENSE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_DEFENSE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_DEFENSE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_DEFENSE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_DEFENSE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_BUG_ALERT",
+            "upgrades": 1
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_GOOD_FAIRY_OF_THE_POND",
+            "upgrades": 0
+          },
+          {
+            "id": "ASCENDERS_BANE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_ADVENT_OF_THE_ELD_LANCE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_STARRY_SKY",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_MICHELLE_KIND_MINDREADER",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_NATURES_GUIDANCE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_WIND_FAIRY",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_XII_WOLFRAUD_HANGED_MAN",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_PRIMAL_GIANT",
+            "upgrades": 0
+          }
+        ],
+        "relics": [
+          "MOLTEN_EGG",
+          "REPTILE_TRINKET",
+          "WING_CHARM"
+        ],
+        "potions": [
+          "BLOOD_POTION"
+        ],
+        "hp_fraction": 0.5617735434881962,
+        "room": "Elite",
+        "slot": "mix",
+        "archetypes": [
+          "combo",
+          "fairy",
+          "evolution",
+          "unkilling"
+        ]
+      },
+      "privileged": true,
+      "loop_cut": true,
+      "stall_turns": 12,
+      "labels": false
+    },
+    "actions": [
+      5,
+      7,
+      2,
+      4,
+      3,
+      1,
+      1,
+      4,
+      2,
+      0,
+      3,
+      0,
+      2,
+      2,
+      1,
+      1,
+      0,
+      1,
+      3,
+      2,
+      0,
+      4,
+      1,
+      1,
+      3,
+      0,
+      6,
+      0,
+      18,
+      1,
+      1,
+      7,
+      0,
+      3,
+      0,
+      12,
+      8,
+      3,
+      0,
+      0,
+      7,
+      1,
+      0,
+      0,
+      1,
+      1,
+      1,
+      1,
+      3,
+      4,
+      4,
+      1,
+      0,
+      16,
+      4,
+      5,
+      2
+    ]
+  },
+  {
+    "case": "homecoming_during_combat",
+    "reset": {
+      "op": "reset",
+      "mode": "combat",
+      "spec": {
+        "character": "SHADOWVERSEBYDMOD_CHARACTER_FORESTCRAFT_CHARACTER",
+        "ascension": 10,
+        "seed": "M292_786533232",
+        "act": 0,
+        "encounter": "regular",
+        "deck": [
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_ATTACK",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_ATTACK",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_ATTACK",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_ATTACK",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_ATTACK",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_DEFENSE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_DEFENSE",
+            "upgrades": 1
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_DEFENSE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_FOREST_DEFENSE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_BUG_ALERT",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_GOOD_FAIRY_OF_THE_POND",
+            "upgrades": 0
+          },
+          {
+            "id": "ASCENDERS_BANE",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_VERDANT_STEWARD",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_RUFLET_PRIMEVAL_FAIRY",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_VERDANT_STEWARD",
+            "upgrades": 1
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_VERDANT_STEWARD",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_BEETLE_WARRIOR",
+            "upgrades": 0
+          },
+          {
+            "id": "SHADOWVERSEBYDMOD_CARD_HOMECOMING",
+            "upgrades": 0
+          }
+        ],
+        "relics": [
+          "GHOST_SEED",
+          "KUSARIGAMA",
+          "REGAL_PILLOW"
+        ],
+        "potions": [],
+        "hp_fraction": 0.7156946449600453,
+        "room": "Monster",
+        "slot": "mix",
+        "archetypes": [
+          "combo",
+          "fairy",
+          "evolution",
+          "unkilling"
+        ]
+      },
+      "privileged": true,
+      "loop_cut": true,
+      "stall_turns": 12,
+      "labels": false
+    },
+    "actions": [
+      7,
+      4,
+      3,
+      0,
+      0,
+      0,
+      3,
+      2,
+      0,
+      0,
+      6,
+      4,
+      1,
+      3,
+      3,
+      1
+    ]
+  }
+]

@@ -24,12 +24,22 @@ public static class Bootstrap
         _done = true;
         Pump.Instance.Attach();
         GodotShim.Install();
-        GameShim.Install();
+        GameShim.InstallEarly();
         TestMode.TurnOnInternal();
+        Directory.CreateDirectory(VirtualFs.UserDir);
         SaveManager.Instance.InitSettingsDataForTest();
         SaveManager.Instance.InitPrefsDataForTest();
+        SaveManager.Instance.Progress = MegaCrit.Sts2.Core.Saves.ProgressState.CreateDefault();
+        SaveManager.Instance.Progress.EnableFtues = false;
+        SaveManager.Instance.InitProfileId(1);
         SaveManager.Instance.SettingsSave.Language = Language;
-        ModManager.Initialize(null!, null, null).GetAwaiter().GetResult();   // 测试模式下直接跳过，不加载任何模组
+        SaveManager.Instance.SettingsSave.ModSettings = new MegaCrit.Sts2.Core.Modding.ModSettings { PlayerAgreedToModLoading = true };
+        ModShim.InstallBeforeMods();
+        HarmonyLib.AccessTools.PropertySetter(typeof(TestMode), nameof(TestMode.IsOn))!.Invoke(null, new object[] { false });
+        ModManager.Initialize(new ModShim.DiskModFileIo(), SaveManager.Instance.SettingsSave.ModSettings, new MegaCrit.Sts2.Core.Debug.SemanticVersion(0, 114, 0)).GetAwaiter().GetResult();
+        TestMode.TurnOnInternal();
+        GameShim.Install();
+        ModShim.InstallAfterMods();
         LocManager.Initialize();
         AssemblyInfo.Init();        // v0.111.0 起：内容排序（ContentSorter）要先知道哪些类型属于本体
         ModelDb.Init();
@@ -37,5 +47,6 @@ public static class Bootstrap
         ModelDb.InitIds();
         MessageTypes.Initialize();
         ActionTypes.Initialize();
+        Pump.Instance.RunUntilIdle();
     }
 }

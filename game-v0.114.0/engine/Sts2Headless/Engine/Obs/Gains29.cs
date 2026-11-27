@@ -87,7 +87,7 @@ public sealed partial class Observation
             var cs = me.Creature.CombatState!;
             int plays = PlayCount(c, tgt);
             int H = OthersInHand(pcs, c);                                   // 打出时手里其余的牌（出牌时这张已经移去结算牌堆）
-            int space = Math.Max(0, CardPile.MaxCardsInHand - H);
+            int space = Math.Max(0, MaxHandSize(me) - H);
             var draws = pcs.DrawPile.Cards; var discards = pcs.DiscardPile.Cards;
             int D = draws.Count, R = discards.Count;
             float Var(string name) => c.DynamicVars.TryGetValue(name, out var v) ? (float)v.BaseValue : 0;
@@ -390,7 +390,7 @@ public sealed partial class Observation
         {
             var pcs = me.PlayerCombatState!;
             float Var(string name) => p.DynamicVars.TryGetValue(name, out var v) ? (float)v.BaseValue : 0;
-            int space = Math.Max(0, CardPile.MaxCardsInHand - handAfter);
+            int space = Math.Max(0, MaxHandSize(me) - handAfter);
             switch (p)
             {
                 case PT.EnergyPotion or PT.RadiantTincture: en += Var("Energy"); break;
@@ -431,7 +431,7 @@ public sealed partial class Observation
             int pile = pcs.DrawPile.Cards.Count + pcs.DiscardPile.Cards.Count + Math.Max(0, extraDiscard);
             float rawDraw = draw;
             draw = Math.Min(draw, pile);
-            float space = Math.Max(0, CardPile.MaxCardsInHand - handAfter);
+            float space = Math.Max(0, MaxHandSize(me) - handAfter);
             float drawn = Math.Min(draw, space);
             float total = Math.Min(draw + gen, space);
             total -= Math.Min(g.Back, handAfter + total);      // 抽完之后放回一张（手里有牌才放）

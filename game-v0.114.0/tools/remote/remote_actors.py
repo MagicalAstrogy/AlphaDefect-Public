@@ -28,7 +28,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "python"))
 
 from sts2rl.actor import run_actor  # noqa: E402
-from sts2rl.bridge import load_token, traj_loop, weights_loop  # noqa: E402
+from sts2rl.bridge import archetypes_loop, load_token, traj_loop, weights_loop  # noqa: E402
 from sts2rl.config import TrainConfig  # noqa: E402
 from sts2rl.resources import start_sampler  # noqa: E402
 
@@ -45,20 +45,35 @@ def main() -> None:
     ap.add_argument("--rank0", type=int, default=100)
     # 本机权重文件（采集进程与评测读它）：同一台机器上同时有两条训练线的采集时各用各的（储君为 /dev/shm/sts2rl_regent.pt）；默认同原来
     ap.add_argument("--weights", default="")
+    ap.add_argument("--device", choices=("cpu", "cuda", "auto"), default="auto")
+    ap.add_argument("--actor-threads", type=int)
+    ap.add_argument("--weight-deltas", action="store_true", help="Use the collector relay's lossless weight updates")
     a = ap.parse_args()
     run_dir = Path(a.run_dir).expanduser(); run_dir.mkdir(parents=True, exist_ok=True)
     cfg = TrainConfig.from_args(["--config", a.config, "--run-dir", str(run_dir)])
     cfg.actors, cfg.envs_per_actor, cfg.room_log = a.actors, a.envs, 0.0
-    cfg.actor_device = "cuda"
+    import torch
+    cfg.actor_device = ("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device
+    if a.actor_threads is not None:
+        cfg.actor_threads = a.actor_threads
     token = load_token(a.token_file)
     shm = Path("/dev/shm") if Path("/dev/shm").exists() else run_dir
     weights = Path(a.weights) if a.weights else shm / "sts2rl_remote.pt"
     stop_t = threading.Event()
     status: dict = {"started": time.time(), "host": a.host, "actors": a.actors, "envs": a.envs}
-    threading.Thread(target=weights_loop, args=(a.host, a.port, token, weights, stop_t, status), daemon=True).start()
+    quit_ = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: quit_.set())
+    signal.signal(signal.SIGINT, lambda *_: quit_.set())
+    if cfg.rolling_archetypes:
+        threading.Thread(target=archetypes_loop, args=(a.host, a.port, token, run_dir, cfg.character, stop_t, status),
+                         daemon=True).start()
+    threading.Thread(target=weights_loop, args=(a.host, a.port, token, weights, stop_t, status, a.weight_deltas),
+                     daemon=True).start()
     print("等第一份权重…", flush=True)
-    while "version" not in status:
-        time.sleep(1)
+    while "version" not in status or (cfg.rolling_archetypes and "archetype_epoch" not in status):
+        if quit_.wait(1):
+            stop_t.set()
+            return
     print(f"拿到权重第 {status['version']} 版，起 {a.actors} 个采集进程 × {a.envs} 个引擎", flush=True)
 
     ctx = mp.get_context("spawn")
@@ -75,9 +90,6 @@ def main() -> None:
     for r in range(a.rank0, a.rank0 + a.actors):
         spawn(r)
     sampler_stop = threading.Event(); start_sampler(run_dir, sampler_stop)
-    quit_ = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: quit_.set())
-    signal.signal(signal.SIGINT, lambda *_: quit_.set())
     restarts = 0
     while not quit_.wait(30):
         for r, p in list(procs.items()):

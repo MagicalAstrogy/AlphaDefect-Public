@@ -15,9 +15,16 @@ namespace Sts2Headless;
 /// </summary>
 public static class SelfCheck
 {
-    static readonly string[] Chars = { "IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER", "FOOL" };   // v0.113.0 加了第六个角色 FOOL
+    static readonly string[] BaseChars = { "IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER", "FOOL" };   // v0.113.0 加了第六个角色 FOOL
+    static IEnumerable<string> Chars => BaseChars.Append(ShadowverseBridge.ForestcraftId);
     /// <summary>引擎代码里直接写的词表键（不经 ModelDb 的），新版词表里应该都有。</summary>
-    static readonly string[] CodeKeys = { "STAT:STARS", "CARDMOD:REPLAY", "CARDMOD:COST_NEXT_TURN", "CARDMOD:COST_AFTER_PLAY", "CARDMOD:COPY", "CARDMOD:RETURN_NEXT_TURN", "CARDMOD:BRIDGE_POOL", Vocab.ShopRemoval };
+    static readonly string[] CodeKeys =
+    {
+        "STAT:STARS", "CARDMOD:REPLAY", "CARDMOD:COST_NEXT_TURN", "CARDMOD:COST_AFTER_PLAY",
+        "CARDMOD:COPY", "CARDMOD:RETURN_NEXT_TURN", "CARDMOD:BRIDGE_POOL", Vocab.ShopRemoval,
+        "CARDMOD:SUPER_EVOLVED", "CARDMOD:ACCELERATE_ACTIVE", "CARDMOD:CRYSTALLIZE_ACTIVE",
+        "CARDMOD:ENHANCE_ACTIVE", "CARDMOD:FUSED", "CARDMOD:COMBO_ACTIVE",
+    };
 
     public static int Run(int runs, bool all)
     {

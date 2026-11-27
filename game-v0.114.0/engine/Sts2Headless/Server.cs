@@ -224,6 +224,9 @@ public static class Server
                         int bonusHp = req.TryGetProperty("bonus_hp", out var bhp) && bhp.ValueKind == JsonValueKind.Number ? bhp.GetInt32() : 0;
                         if (bonusHp is < 0 or > 500) throw new ArgumentException($"bonus_hp 须在 0–500，收到 {bonusHp}");
                         HeadlessRun.BonusHp = bonusHp;
+                        HeadlessRun.SelectedArchetypes = req.TryGetProperty("archetypes", out var archEl) && archEl.ValueKind == JsonValueKind.Array
+                            ? archEl.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
+                            : null;
                         // 整局可带 "act_start"（开幕快照，见 ActStart）：从那一幕开局
                         ActStartSnapshot? actStart = mode != "combat" && req.TryGetProperty("act_start", out var ast) && ast.ValueKind == JsonValueKind.Object
                             ? ast.Deserialize<ActStartSnapshot>(JsonOptions) : null;

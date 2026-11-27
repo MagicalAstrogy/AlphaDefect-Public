@@ -37,13 +37,14 @@ DECK_VIEW = 13
 
 
 def deck_view(o: Obs) -> Obs:
-    """牌组打分的输入：只留玩家自己的状态（全局、角色、牌组、遗物、药水），去掉地图、选项、供选择的牌和候选。
-    同一个局面不论停在选路线、选牌还是商店，打分的输入都一样；只在战斗之外使用。"""
+    """牌组打分的输入：只留玩家自己的状态（全局、角色、牌组、遗物、药水，以及挂在全局记录上的当前生效体系 ARCHETYPE:*），
+    去掉地图、选项、供选择的牌和候选。同一个局面不论停在选路线、选牌还是商店，打分的输入都一样；只在战斗之外使用。"""
     k, z = o.tok_ints[:, 0], o.tok_ints[:, 2]
+    arch_pw = (k == TokenKind.POWER) & (z == Zone.ALLY) & (o.tok_ints[:, 3] == 0)
     keep = ((k == TokenKind.GLOBAL) | ((k == TokenKind.CREATURE) & (z == Zone.ALLY)) | ((k == TokenKind.CARD) & (z == Zone.DECK))
-            | (((k == TokenKind.RELIC) | (k == TokenKind.POTION)) & (z == Zone.ALLY)))
+            | (((k == TokenKind.RELIC) | (k == TokenKind.POTION)) & (z == Zone.ALLY)) | arch_pw)
     ti, tf = o.tok_ints[keep].copy(), o.tok_feats[keep].copy()
-    ti[:, 3] = -1
+    ti[:, 3] = np.where((ti[:, 0] == TokenKind.POWER) & (o.tok_ints[keep, 3] == 0), 0, -1)
     tf[ti[:, 0] == TokenKind.GLOBAL, 14:22] = 0         # 当前房间类型、已选数量随决策而变，与局面无关（格式 29 的新列 22–29 不在其内）
     h = o.header.copy(); h[1] = DECK_VIEW; h[2] = int(keep.sum()); h[3] = 0
     return Obs(h, ti, tf, o.tok_priv[keep].copy(), np.zeros((0, CAND_INTS), np.int32), np.zeros((0, CAND_FEATS), np.float32))

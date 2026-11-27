@@ -41,9 +41,11 @@ public sealed class UiFlows : IDisposable
     /// <summary>NCombatUi.OnCombatWon：发战斗奖励；不给奖励的战斗直接“继续”（ProceedWithoutRewards，原有 1 秒等待省略）。</summary>
     /// <summary>本进程内获胜的战斗数（导出到观测头部，供训练端判断战斗结束）。</summary>
     public static int CombatsWon { get; private set; }
+    public CombatRoom? LastWonRoom { get; private set; }
 
-    static void OnCombatWon(CombatRoom room)
+    void OnCombatWon(CombatRoom room)
     {
+        LastWonRoom = room;
         CombatsWon++;
         if (room.Encounter.ShouldGiveRewards) TaskHelper.RunSafely(room.OfferRoomEndRewards());
         else TaskHelper.RunSafely(RunManager.Instance.ProceedFromTerminalRewardsScreenAsync());   // v0.113.0 原名改成同步包装，异步版加了 Async

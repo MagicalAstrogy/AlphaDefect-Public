@@ -84,7 +84,8 @@ public sealed class RunSession : IDisposable
         string sig = string.Join(",", pcs.Hand.Cards.Select(c => $"{c.Id.Entry}+{c.CurrentUpgradeLevel}").OrderBy(x => x, StringComparer.Ordinal))
                      + $"|{Me.Creature.CurrentHp}|{foes.Count}"
                      // 药水栏也算进局面：连用几瓶不加血不加格挡的药水时手牌、血量都没变，但药水用掉了，不是回到原状（第一次上线时误截断的多是这种）
-                     + "|" + string.Join(",", Me.PotionSlots.Select(x => x?.Id.Entry ?? "-"));
+                     + "|" + string.Join(",", Me.PotionSlots.Select(x => x?.Id.Entry ?? "-"))
+                     + ShadowverseBridge.LoopStateSuffix(Me, pcs, cs);
         // 能量比上一次同局面时少了不算重复：花能量的循环会自己停（被塞满黏液时连出黏液，敌人往手里补新的，手牌看着没变；第二版上线时误截断的就是这种）。
         // 能量不变或变多照算（猎人杀手那局是 0 费的闪耀打击）。星同理：粒子墙（0 能量、2 星、回到手里）在敏捷被压到很低、格挡加不上时会连出，
         // 但每次花 2 星、星用完就停（第三版上线后剩下的 3 次截断都是它）；猎人杀手那局每圈 +2 星，照算
@@ -393,7 +394,18 @@ public sealed class RunSession : IDisposable
     {
         Pump.Instance.RunUntilIdle();
         var s = State;
-        if (Fault() is { } why) return new Decision(DecisionKind.Stuck) { Context = why };
+        if (Fault() is { } why)
+        {
+            // A nested play can still finish after the game emitted CombatWon and tore down the combat.
+            // In a standalone practice fight the native result for this exact room is already final.
+            if (CombatOnly && _nextEncounter == null && !CombatManager.Instance.IsInProgress && !CombatManager.Instance.IsStarting
+                && _uiFlows?.LastWonRoom is { } won && ReferenceEquals(won, s.CurrentRoom) && IsVictory)
+            {
+                Console.Error.WriteLine($"[post-victory-error] {won.Encounter.Id.Entry} {why}");
+                return new Decision(DecisionKind.GameOver) { Context = $"胜利（{why}）" };
+            }
+            return new Decision(DecisionKind.Stuck) { Context = why };
+        }
         // 只打一场战斗的模式：战斗没开起来（停在“正在开始”）时不能当成战斗结束、记为胜利
         if (CombatOnly && !CombatManager.Instance.IsInProgress && CombatManager.Instance.IsStarting)
             return new Decision(DecisionKind.Stuck) { Context = "战斗中但不在出牌阶段（战斗停在正在开始）" };
@@ -446,11 +458,15 @@ public sealed class RunSession : IDisposable
     public void Choose(Decision d, int index)
     {
         Steps++;
+        if (d.Kind == DecisionKind.Combat && d.Choices[index].Kind != ActionKind.FuseCard)
+            CancelledFusions.Clear();
         if (LoopCut || StallTurns > 0) { _lastLabels.Enqueue($"{d.Kind}:{d.Choices[index].Label}"); while (_lastLabels.Count > 8) _lastLabels.Dequeue(); }
         var t = Pump.Instance.Start(d.Choices[index].Run);
         if (t.IsFaulted) throw new InvalidOperationException($"执行“{d.Choices[index].Label}”出错", t.Exception);
         if (!t.IsCompleted) _inflight.Add((t, d.Choices[index].Label));
         AfterChoice();
+        if (d.Choices[index].Kind == ActionKind.FuseCard && Selector.Pending == null)
+            CancelledFusions.Clear();  // automatic fusion has already changed the hand
     }
 
     /// <summary>
@@ -504,8 +520,21 @@ public sealed class RunSession : IDisposable
         _inflight.RemoveAll(x => x.Task.IsCompletedSuccessfully);
         foreach (var (t, label) in _inflight)
             if (t.IsFaulted) return $"执行“{label}”出错：{t.Exception!.GetBaseException().Message}";
-        if (GodotShim.ErrorTotal != _errorBase) return "游戏报错：" + GodotShim.LastError;
-        return null;
+        if (GodotShim.ErrorTotal == _errorBase) return null;
+        // An amulet's countdown can win the fight before its source card returns to a
+        // combat pile. The game has already opened this room's rewards at that point.
+        if (!CombatOnly && !CombatManager.Instance.IsInProgress
+            && !CombatManager.Instance.IsStarting && _uiFlows?.LastWonRoom is { } won && ReferenceEquals(won, State.CurrentRoom)
+            && ReferenceEquals(RewardsFlow.Pending?.Set.Room, won)
+            && GodotShim.ErrorTotal == _errorBase + 1
+            && GodotShim.LastErrorFull.Contains("CardPileCmd.AddGeneratedCardToCombat(")
+            && GodotShim.LastErrorFull.Contains("AmuletOrbModel.ReturnSourceCardToPile("))
+        {
+            Console.Error.WriteLine($"[post-victory-error] {won.Encounter.Id.Entry} {GodotShim.LastError}");
+            _errorBase = GodotShim.ErrorTotal;
+            return null;
+        }
+        return "游戏报错：" + GodotShim.LastError;
     }
 
     /// <summary>终结奖励界面离开后，执行界面上“继续”按钮的逻辑（NRewardsScreen.OnProceedButtonPressed）。</summary>
@@ -534,17 +563,21 @@ public sealed class RunSession : IDisposable
     // 选牌界面拆成逐张选：_selecting 是当前界面，_selected 是已选下标
     PendingCardChoice? _selecting;
     readonly List<int> _selected = new();
+    internal readonly HashSet<CardModel> CancelledFusions = new(ReferenceEqualityComparer.Instance);
     /// <summary>观测用：当前选牌界面与已选的下标。</summary>
     internal PendingCardChoice? Selecting => _selecting;
     internal IReadOnlyList<int> SelectedIndices => _selected;
 
     Decision CardSelectDecision(PendingCardChoice pc)
     {
-        if (!ReferenceEquals(pc, _selecting)) { _selecting = pc; _selected.Clear(); }
+        if (!ReferenceEquals(pc, _selecting))
+        {
+            _selecting = pc;
+            _selected.Clear();
+        }
         int max = Math.Min(pc.Max, pc.Options.Count);
         int min = Math.Min(pc.Min, max);
-        // 从牌组里选牌升级（休息处锻造、事件等，CardSelectCmd.FromDeckForUpgrade）：只要有能升级的牌，就不许取消、至少选一张
-        // （2026-10-26 用户决定。原版界面可以关掉选牌、回到休息处改选别的，回放里 11 次升级选牌有 4 次这样空走一趟）
+        // 从牌组里选牌升级（休息处锻造、事件等，CardSelectCmd.FromDeckForUpgrade）：只要有可选牌，就不许取消、至少选一张
         bool upgrade = pc.Info?.Method == "FromDeckForUpgrade" && max > 0;
         if (upgrade) min = Math.Max(min, 1);
         bool cancel = pc.Cancelable && !upgrade && _selected.Count == 0 && !ReferenceEquals(_cancelRoom, State.CurrentRoom);
@@ -564,12 +597,21 @@ public sealed class RunSession : IDisposable
             d.Add(ActionKind.SelectCard, "选 " + pc.Options[i].Id.Entry, () =>
             {
                 _selected.Add(k);
-                if (_selected.Count >= max) pc.Resolve(_selected.ToList());
+                if (_selected.Count >= max) ResolveSelection();
             }, a: pc.Options[i], b: upgradeAny ? Observation.UpgradedCopy(pc.Options[i]) : null);
         }
-        if (_selected.Count >= min) d.Add(ActionKind.ConfirmSelection, "确认", () => pc.Resolve(_selected.ToList()));
+        void ResolveSelection()
+        {
+            if (pc.FusionSource is { } card)
+            {
+                if (_selected.Count == 0) CancelledFusions.Add(card);
+                else CancelledFusions.Clear();
+            }
+            pc.Resolve(_selected.ToList());
+        }
+        if (_selected.Count >= min) d.Add(ActionKind.ConfirmSelection, "确认", ResolveSelection);
         // 关闭按钮（如锻造、删牌界面）：返回空集，调用方按“没选”处理
-        if (cancel) d.Add(ActionKind.Leave, "取消", () => { _cancelRoom = State.CurrentRoom; pc.Resolve(Array.Empty<int>()); });
+        if (cancel) d.Add(ActionKind.Leave, "取消", () => { _cancelRoom = State.CurrentRoom; ResolveSelection(); });
         return d;
     }
 
@@ -690,10 +732,13 @@ public sealed class RunSession : IDisposable
         var d = new Decision(DecisionKind.Combat) { Context = $"第 {pcs.TurnNumber} 回合" };
         var targets = new List<Creature?> { null };
         targets.AddRange(cs.Creatures.Where(c => c.IsAlive));
+        IEnumerable<Creature?> ManualTargets(TargetType type) =>
+            MinionLib.Targeting.CustomTargetTypeManager.TryGetCustomTargetType(type, out var custom, false) && !custom.IsSingleTarget
+                ? [null] : targets;
         foreach (CardModel c in PileType.Hand.GetPile(Me).Cards)
         {
             if (!c.CanPlay(out _, out _)) continue;
-            foreach (var t in targets)
+            foreach (var t in ManualTargets(c.TargetType))
                 if (c.CanPlayTargeting(t))
                 {
                     var target = t;
@@ -701,12 +746,13 @@ public sealed class RunSession : IDisposable
                 }
         }
         foreach (var p in UsablePotions(inCombat: true))
-            foreach (var t in targets)
+            foreach (var t in ManualTargets(p.TargetType))
                 if (p.IsValidTarget(t))
                 {
                     var target = t;
                     d.Add(ActionKind.UsePotion, $"用 {p.Id.Entry}{TargetLabel(t)}", () => p.EnqueueManualUse(target), a: p, b: t);
                 }
+        ShadowverseBridge.AddCombatActions(this, d, Me, pcs, cs);
         int turn = pcs.TurnNumber;
         d.Add(ActionKind.EndTurn, "结束回合", () => RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new EndPlayerTurnAction(Me, turn)));
         if (LoopCut && LoopRepeated(pcs, cs))

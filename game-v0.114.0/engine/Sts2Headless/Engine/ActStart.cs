@@ -63,6 +63,7 @@ public static class ActStart
     /// <summary>按开幕快照开一局：建局、还原玩家与整局记录、进入那一幕。</summary>
     public static async Task Start(string characterId, int ascension, string seed, ActStartSnapshot a)
     {
+        if (Snapshot.ArchetypeData(a.Player) is { } pool) HeadlessRun.SelectedArchetypes = pool.SelectedArchetypeIds;
         await HeadlessRun.CreateRun(characterId, ascension, seed);
         var s = RunManager.Instance.DebugOnlyGetState()!;
         if (a.Act < 1 || a.Act >= s.Acts.Count) throw new ArgumentException($"开幕快照的幕号 {a.Act} 不在 1–{s.Acts.Count - 1}");

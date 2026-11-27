@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from sts2env.protocol import ActionKind
+
 
 def _content(o, j: int, kids: dict[int, list[int]]) -> tuple:
     """记录 j 的内容键：类型、ID、区域、附加编号、全部特征，加上挂在它上面的附加记录（按内容排序）。"""
@@ -33,7 +35,9 @@ def equivalence_classes(o) -> list[int]:
     cls = []
     for c in range(n):
         a, b = int(ci[c, 1]), int(ci[c, 2])
-        key = (int(ci[c, 0]), int(ci[c, 3]), cf[c].tobytes(), _content(o, a, kids) if a >= 0 else None, b)
+        kind = int(ci[c, 0])
+        source = a if kind == ActionKind.RIGHT_CLICK_POWER else (_content(o, a, kids) if a >= 0 else None)
+        key = (kind, int(ci[c, 3]), cf[c].tobytes(), source, b)
         cls.append(first.setdefault(key, c))
     return cls
 

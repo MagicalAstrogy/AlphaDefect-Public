@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Models;
 
@@ -51,6 +52,8 @@ public sealed partial class Observation
         public readonly Dictionary<Creature, bool> Hittable = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<(object, object?), (object targets, int v)> AtkSingle = new(RefPair.Instance), AtkTotal = new(RefPair.Instance);
         public object? HittableOf, MelodyOf;
+        public Player? HandSizeOf;
+        public int HandSize;
         public readonly bool?[] Melody = new bool?[3];
         public IReadOnlyList<Creature>? HittableEnemies;
         /// <summary>大于 0 时停用（临时改了局面的时候，见文件头）。</summary>
@@ -60,6 +63,7 @@ public sealed partial class Observation
         {
             Preview.Clear(); Plays.Clear(); Keywords.Clear(); CanPlay.Clear(); Cost.Clear(); StarCost.Clear(); Hittable.Clear(); AtkSingle.Clear(); AtkTotal.Clear();
             HittableOf = null; HittableEnemies = null; Off = 0;
+            HandSizeOf = null;
             MelodyOf = null; Melody[0] = Melody[1] = Melody[2] = null;
         }
     }
@@ -223,6 +227,19 @@ public sealed partial class Observation
     {
         var p = GameCompat.Property(typeof(CardModel), name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, "本回合临时的保留、奇巧（编码提速）");
         return p?.GetMethod is { } g && p.PropertyType == typeof(bool) ? (Func<CardModel, bool>)Delegate.CreateDelegate(typeof(Func<CardModel, bool>), g) : null;
+    }
+
+    // 手牌上限由 RitsuLib 遍历钩子算出。同一帧的各个抽牌预演共享该玩家的结果。
+    static int MaxHandSize(Player player)
+    {
+        var m = Memo;
+        if (m == null) return ShadowverseBridge.GetMaxHandSize(player);
+        if (!ReferenceEquals(m.HandSizeOf, player))
+        {
+            m.HandSize = ShadowverseBridge.GetMaxHandSize(player);
+            m.HandSizeOf = player;
+        }
+        return m.HandSize;
     }
 
     /// <summary>同 c.ShouldRetainThisTurn（关键字取 Kw 的记忆）。</summary>

@@ -34,8 +34,9 @@ public sealed partial class Observation
         // 候选；引用到尚未编码的对象时，补一条“供选择”区域的记录
         foreach (var ch in d.Choices)
         {
-            // 升级预览的那份复制品单独记在“升级预览”区域（版本 9）
-            if (ch.Kind == ActionKind.SelectCard && ch.B is CardModel up && !_index.ContainsKey(up)) AddCard(up, Zone.UpgradePreview);
+            // 升级 / 进化 / 超进化预览的那份复制品单独记在“升级预览”区域（版本 9）
+            if (ch.Kind is ActionKind.SelectCard or ActionKind.EvolveCard or ActionKind.SuperEvolveCard && ch.B is CardModel up && !_index.ContainsKey(up))
+                AddCard(up, Zone.UpgradePreview);
             int a = Ref(ch.A), b = Ref(ch.B);
             // 前往地图节点：对象 B 为这个节点的路线摘要
             if (b < 0 && ch.Kind == ActionKind.MapMove && ch.A is MapPoint mp && _route.TryGetValue(mp, out int ri)) b = ri;

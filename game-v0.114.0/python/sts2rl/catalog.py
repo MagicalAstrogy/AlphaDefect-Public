@@ -15,6 +15,7 @@ class Catalog:
         """version 默认为 engine/game_version.txt 里的游戏版本（sts2env.gamever）。"""
         path = catalog_path(version)
         doc = json.loads(path.read_text(encoding="utf-8"))
+        self.archetype_supplements = doc.get("archetype_supplements", {})
         self.version = doc["game_version"]
         self.vocab_size = doc["vocab_size"]
         self.entities = {e["key"]: e for e in doc["entities"]}
@@ -27,7 +28,11 @@ class Catalog:
         return (REPO / "engine" / "catalog" / "vocab.txt").read_text(encoding="utf-8").split("\n")
 
     def card_pool(self, pool: str, rarities: tuple[str, ...]) -> list[str]:
-        return sorted(e["key"].split(".", 1)[1] for e in self.of("CARD") if e.get("pool") == pool and e.get("rarity") in rarities)
+        members = self.entities.get("CARD_POOL." + pool, {}).get("card_archetypes")
+        return sorted(e["key"].split(".", 1)[1] for e in self.of("CARD")
+                      if (e["key"].split(".", 1)[1] in members if members is not None else e.get("pool") == pool)
+                      and e.get("rarity") in rarities
+                      and e.get("multiplayer_constraint") != "MultiplayerOnly")
 
     def relic_pool(self, pools: tuple[str, ...], rarities: tuple[str, ...], exclude_obtain_effects: bool = True) -> list[str]:
         out = []

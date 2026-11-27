@@ -3,12 +3,14 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net9.0</TargetFramework>
+    <RollForward>Major</RollForward>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <InvariantGlobalization>false</InvariantGlobalization>
     <ServerGarbageCollection>false</ServerGarbageCollection>
+    <TieredPGO>true</TieredPGO>
     <!-- 游戏程序集所在目录：从安装目录复制到本地，按版本分目录，不入库。版本写在 engine/game_version.txt（engine/Directory.Build.props 读它） -->
     <Sts2GameDir Condition="'$(Sts2GameDir)' == ''">$(HOME)/.local/share/sls2/game/$(Sts2GameVersion)</Sts2GameDir>
   </PropertyGroup>
@@ -18,6 +20,13 @@
     <Reference Include="sts2"><HintPath>$(Sts2GameDir)/sts2.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="GodotSharp"><HintPath>$(Sts2GameDir)/GodotSharp.dll</HintPath><Private>false</Private></Reference>
     <Reference Include="0Harmony"><HintPath>$(Sts2GameDir)/0Harmony.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="MinionLib"><HintPath>$(Sts2GameDir)/mods/MinionLib/MinionLib.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="STS2-RitsuLib"><HintPath>$(Sts2GameDir)/mods/STS2-RitsuLib/compat/0.114.0/STS2-RitsuLib.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="STS2-RitsuLib.Runtime"><HintPath>$(Sts2GameDir)/mods/STS2-RitsuLib/compat/0.114.0/STS2-RitsuLib.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="STS2-RitsuLib.Shared"><HintPath>$(Sts2GameDir)/mods/STS2-RitsuLib/shared/STS2-RitsuLib.Shared.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="STS2-RitsuLib.Settings"><HintPath>$(Sts2GameDir)/mods/STS2-RitsuLib/shared/STS2-RitsuLib.Settings.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="STS2-RitsuLib.Ui"><HintPath>$(Sts2GameDir)/mods/STS2-RitsuLib/shared/STS2-RitsuLib.Ui.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="shadowversebydmod"><HintPath>$(Sts2GameDir)/mods/shadowversebydmod/shadowversebydmod.dll</HintPath><Private>false</Private></Reference>
   </ItemGroup>
 
   <ItemGroup>

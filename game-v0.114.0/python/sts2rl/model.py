@@ -27,7 +27,7 @@ from .features import N_POOLS
 
 @dataclass
 class ModelConfig:
-    vocab_size: int = 4096          # 预留余量，新内容追加 ID 时不必改网络形状
+    vocab_size: int = 8192          # 预留余量，覆盖原版 + ShadowverseBydMod 全词表（6789 项）且留出追加空间
     d: int = 128
     layers: int = 2
     heads: int = 4
@@ -536,11 +536,8 @@ class PolicyValueNet(nn.Module):
         vs = self.cfg.vocab_size
 
         # 候选打分：引用核心记录用其上下文表示，否则用记录自身的嵌入
-        ref_table = torch.cat([ctx.to(e.dtype), e], 0)                            # [2S, d]
-        def gather_ref(idx):
-            return torch.where((idx >= 0)[:, None], self._take(ref_table, idx.clamp(min=0)), self.none_ref)
         ci = b["cand_ints"]
-        ha, hb = gather_ref(b["cand_a"]), gather_ref(b["cand_b"])
+        ha, hb = self._candidate_refs(b, e, ctx)
         act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
         if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
             act = act + self.cand_v19(b["cand_feats"][:, 8:12])
@@ -658,17 +655,22 @@ class PolicyValueNet(nn.Module):
         add = torch.cat([self.rcy_a(fc) * va, self.rcy_b(fc) * vb])
         return {"tok": tok, "tok_add": add, "pool": self.rcy_p(fs), "cand": self.rcy_c(fc), "l1": lg1.detach()}
 
+    def _candidate_refs(self, b, e, ctx):
+        # Creature references point into ctx after powers and moves are aggregated.
+        # Directed minion actions have the acting creature in A and the target in B.
+        table = torch.cat([ctx.to(e.dtype), e], 0)
+        def gather(idx):
+            return torch.where((idx >= 0)[:, None], self._take(table, idx.clamp(min=0)), self.none_ref)
+        return gather(b["cand_a"]), gather(b["cand_b"])
+
     def _cand_logits(self, b: dict, e: torch.Tensor, ctx: torch.Tensor, g: torch.Tensor, cand_add: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
         """候选打分 → [B, width] 的对数几率（没有的位置为 -inf），以及未来读数头的读数（没打开为 None）。"""
         B, K = b["core_idx"].shape
         vs = self.cfg.vocab_size
 
         # 候选打分：引用核心记录用其上下文表示，否则用记录自身的嵌入
-        ref_table = torch.cat([ctx.to(e.dtype), e], 0)                            # [2S, d]
-        def gather_ref(idx):
-            return torch.where((idx >= 0)[:, None], self._take(ref_table, idx.clamp(min=0)), self.none_ref)
         ci = b["cand_ints"]
-        ha, hb = gather_ref(b["cand_a"]), gather_ref(b["cand_b"])
+        ha, hb = self._candidate_refs(b, e, ctx)
         act = self.act_emb(ci[:, 0].clamp(0, self.cfg.n_actions - 1)) + self.cand_id_emb(ci[:, 3].clamp(0, vs - 1)) + self.cand_feat(b["cand_feats"][:, :4]) + self._cand_tail(b["cand_feats"][:, 4:8], ci[:, 0])
         if self.cfg.obs_v19 and b["cand_feats"].shape[1] >= 12:
             act = act + self.cand_v19(b["cand_feats"][:, 8:12])

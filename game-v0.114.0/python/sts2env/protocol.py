@@ -45,7 +45,7 @@ FORMAT_VERSION = 19     # 版本 19（决策记录 227）：候选级的格挡�
 # 2026-11-17 起铁甲战士默认就是这个格式，亡灵契约师同日稍后也改为 28（亡灵契约师决策记录第 2 条）；reset 带 "obs_format": 22、27 仍可要旧格式
 # 版本 29（六个角色统一，2026-11-20，研究报告/2026-11-20_全角色观测缺口调研/R3-格式29规格.md，铁甲战士决策记录第 27 条）：格式 28 的全部内容加本次修正；
 # 每条记录的特征 22 → 30 项（新列 22–29 按记录类型各自编号），每个候选的特征 14 → 20 项（新列 14–19 战斗内外各自编号），帧头不变
-COMPAT_VERSIONS = (12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29)
+COMPAT_VERSIONS = (12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30)
 FORMAT_REGENT = 20
 FORMAT_SILENT = 21
 FORMAT_IRON_NECRO = 22
@@ -56,8 +56,16 @@ FORMAT_FOOL3 = 26
 FORMAT_FOOL4 = 27
 FORMAT_IRON2 = 28
 FORMAT_ALL = 29
-FORMAT_BY_CHARACTER = {"REGENT": FORMAT_REGENT, "SILENT": FORMAT_SILENT2, "IRONCLAD": FORMAT_ALL, "NECROBINDER": FORMAT_IRON2,
-                       "FOOL": FORMAT_FOOL4}
+FORMAT_SHADOWVERSE = 30
+FORMAT_BY_CHARACTER = {
+    "REGENT": FORMAT_REGENT,
+    "SILENT": FORMAT_SILENT2,
+    "IRONCLAD": FORMAT_ALL,
+    "NECROBINDER": FORMAT_IRON2,
+    "FOOL": FORMAT_FOOL4,
+    "FORESTCRAFT": FORMAT_SHADOWVERSE,
+    "SHADOWVERSEBYDMOD_CHARACTER_FORESTCRAFT_CHARACTER": FORMAT_SHADOWVERSE,
+}
 
 
 def format_for(character: str) -> int:
@@ -120,6 +128,13 @@ class ActionKind(IntEnum):
     PICK_RELIC = 16
     SKIP_RELIC = 17
     MINIGAME_CELL = 18
+    FUSE_CARD = 19
+    EVOLVE_CARD = 20
+    SUPER_EVOLVE_CARD = 21
+    CLICK_AMULET = 22
+    RIGHT_CLICK_RELIC = 23
+    RIGHT_CLICK_POWER = 24
+    RIGHT_CLICK_POTION = 25
 
 
 class TokenKind(IntEnum):

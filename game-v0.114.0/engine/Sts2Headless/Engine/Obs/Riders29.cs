@@ -370,7 +370,7 @@ public sealed partial class Observation
             int g = card switch
             {
                 MC.CollisionCourse or MC.ManifestAuthority or MC.Quasar => plays,
-                MC.CrashLanding => Math.Max(0, CardPile.MaxCardsInHand - others.Count),
+                MC.CrashLanding => Math.Max(0, MaxHandSize(me) - others.Count),
                 MC.BundleOfJoy or MC.Jackpot or MC.JackOfAllTrades => Var("Cards") * plays,
                 MC.HeirloomHammer => others.Any(c => c.VisualCardPool.IsColorless) ? Var("Repeat") * plays : 0,
                 MC.Begone => others.Count > 0 ? 1 : 0,

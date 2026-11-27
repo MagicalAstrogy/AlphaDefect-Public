@@ -139,7 +139,7 @@ public sealed partial class Observation
             var pcs = me.PlayerCombatState!;
             var cs = me.Creature.CombatState!;
             if (!MegaCrit.Sts2.Core.Hooks.Hook.ShouldDraw(cs, me, false, out _)) return false;
-            if (pcs.Hand.Cards.Count - 1 >= CardPile.MaxCardsInHand) return false;
+            if (pcs.Hand.Cards.Count - 1 >= MaxHandSize(me)) return false;
             var draw = pcs.DrawPile.Cards; var disc = pcs.DiscardPile.Cards;
             if (draw.Count > 0)
                 return (DrawTop.Known(pcs.DrawPile) > 0 && draw[0].Type == CardType.Skill) || draw.All(x => x.Type == CardType.Skill);
@@ -414,7 +414,7 @@ public sealed partial class Observation
             if (go.Drawn > 0) _cy[1] = DrawRisk29(me, go.Drawn, handAfter + go.Cards);      // G25 候选 15
         }
         catch { }
-        float space = Math.Max(0, CardPile.MaxCardsInHand - handAfter);
+        float space = Math.Max(0, MaxHandSize(me) - handAfter);
         float g13 = Math.Min(go.Cards + witherGen, space);
         // G50 候选 17：这一步之后的可用箭数
         try
@@ -431,7 +431,7 @@ public sealed partial class Observation
         if (_lossAfter == null) return (0, 0, 0, 0, go.Energy, g13);
         // 格式 22：再打一张牌就塞进手里的凋萎；G25：手牌满了它进弃牌堆，不算
         float wither = ch.Kind == ActionKind.PlayCard ? _nextPlaySelfDmg : 0;
-        if (wither > 0 && handAfter + go.Cards >= CardPile.MaxCardsInHand) wither = 0;
+        if (wither > 0 && handAfter + go.Cards >= MaxHandSize(me)) wither = 0;
         float handEx = preNow + wither;
         // 第 3 步
         Dictionary<Creature, FoeMod>? mod = null;

@@ -31,6 +31,7 @@ import torch
 from sts2env import EngineError, VecEnv
 from sts2env.protocol import ActionKind, DecisionKind, TokenKind, Zone
 
+from .archetypes import load_archetype_state, matching_snapshots, sample_train_archetypes, snapshot_archetypes
 from .catalog import Catalog
 from .config import deck_size_ref
 from .curriculum import CombatCurriculum, CurriculumConfig, SnapshotPools
@@ -52,10 +53,11 @@ class Trajectory:
                  "elite_fights", "elite_pots", "boss_pots", "ancient", "cards", "req", "cb_log", "forced", "anc", "seg0", "stage2",
                  "wp_last", "wp_shaped", "wp_rows", "wp_deck", "wp_up", "wp_key",
                  "pg_last", "pg_shaped", "bv_last", "bv_shaped", "pq_v", "pq_entry", "tape", "cx_key", "probe", "gid", "sig", "ms_full",
-                 "co_real", "cb_first", "co_pred", "seg_fill", "det", "srch_ctx", "srch_b3", "fight0", "nv")
+                 "co_real", "cb_first", "co_pred", "seg_fill", "det", "srch_ctx", "srch_b3", "fight0", "nv", "archetypes")
 
     def __init__(self, mode: int, version: int, spec: dict):
         self.mode, self.version, self.spec = mode, version, spec
+        self.archetypes = None  # 本局绑定的 4 体系列表（供 SnapshotPools 与开幕快照原样携带）
         self.req = None     # 这一局的 reset 请求（卡住时记进 stuck.jsonl，照着重放可复现）
         self.cb_log = None  # 整局：当前战斗抽中要记房间结果时，开打时的那一半记录（room_log.py）
         self.obs, self.actions, self.logp, self.values, self.rewards = [], [], [], [], []
@@ -619,6 +621,26 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     cur.pq_weight, cur.pq_power, cur.pq_drop, cur.pq_mix = cfg.boss_pq_weight, cfg.boss_pq_power, cfg.boss_pq_drop, cfg.boss_pq_mix
     pools = SnapshotPools(cfg.snapshot_pool)
     act_pools = {1: deque(maxlen=cfg.act_start_pool), 2: deque(maxlen=cfg.act_start_pool)}   # 开幕快照（中途开局用）
+    arch_state = {"epoch": -1, "phase": None, "mtime": None, "doc": None}
+    if cfg.active_archetypes:
+        cur.set_archetypes(cfg.active_archetypes, nostalgic_cards=True)
+
+    def sync_archetypes() -> None:
+        st, mt = load_archetype_state(cfg.run_dir)
+        if st is None or mt == arch_state["mtime"]:
+            return
+        old_ep, old_ph = arch_state["epoch"], arch_state["phase"]
+        new_ep = int(st.get("epoch", 0))
+        new_ph = st.get("phase", "frontier")
+        focus = list(st.get("focus") or st.get("active") or [])
+        arch_state.update(epoch=new_ep, phase=new_ph, mtime=mt, doc=st)
+        cur.set_archetypes(focus, nostalgic_cards=True)
+        if old_ep >= 0 and (new_ep != old_ep or new_ph != old_ph):
+            # 快照池与开幕池不清空：每份快照已绑定其录制时的 4 体系列表，重打时原样恢复
+            print(f"采集进程 {rank} 更新卡牌体系课程（轮次 {old_ep}→{new_ep}, 阶段={new_ph}）："
+                  f"focus={focus}, retired={st.get('retired')}, locked={st.get('locked')}", flush=True)
+
+    sync_archetypes()
     start_p = np.asarray(cfg.run_start_probs, dtype=float); start_p = start_p / start_p.sum()
     solver = SolverPool(cfg, rank)
     # 房间结果记录（room_log.py）：单独的随机数，不改变课程抽样的随机数序列
@@ -655,7 +677,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
         print(f"采集进程 {rank}：{cfg.search_collect_rooms} 的战斗照部署方式出手（犹豫时 {cfg.search_collect_sims} 次模拟的树搜索）", flush=True)
 
     n = cfg.envs_per_actor
-    n_run = int(round(n * cfg.run_fraction))
+    n_run = cfg.run_env_count(n)
     # 第三幕双 Boss 专项（决策记录 287）：题目文件按修改时间重读
     chain = {"path": (cfg.chain_problems if os.path.isabs(cfg.chain_problems) else os.path.join(cfg.run_dir, cfg.chain_problems)) if cfg.chain_problems else "",
              "mtime": None, "items": [], "w": None}
@@ -670,6 +692,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
         items = [json.loads(l) for l in open(chain["path"], encoding="utf-8") if l.strip()]
         items = [x for x in items if x.get("next") and x.get("snap") and float(x.get("w", 1.0)) > 0]
         if items:
+            for item in items:
+                item["archetypes"] = snapshot_archetypes(item["snap"], item.get("archetypes"))
             w = np.array([float(x.get("w", 1.0)) for x in items])
             chain.update(mtime=mt, items=items, w=w / w.sum())
             print(f"采集进程 {rank} 读入专项题目 {len(items)} 道", flush=True)
@@ -698,17 +722,28 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                    **{k: v for k, v in spec.items() if k != "grp"}}
             req.update(cfg.cut_flags())         # 局面重复截断、跨回合无进展判输（引擎 RunSession.LoopCut、StallTurns）
             req.update(bonus_flags)             # 训练加血（铁甲战士决策记录第 24 条），关闭时为空
+            ep_arch, arch_kind = sample_train_archetypes(arch_state["doc"], rng) if arch_state["doc"] else (list(cfg.active_archetypes or []), "static")
             if cfg.model.future_content:
                 req["future_content"] = True    # 整局预生成内容（决策记录 259）：战斗外的帧多出类型 17 的记录，只进价值头
             if cfg.model.oracle:
                 req["oracle"] = True            # 预知记录（决策记录 280）：战斗外的帧多出类型 20 的记录，只进价值头
             if cfg.manual_gold_start is not None and rng.random() < ramp(cfg.manual_gold_start, cfg.manual_gold_span, version):
                 req["auto_gold"] = False        # 金币改由策略领（决策记录 160），按版本逐步提高这样开局的比例
-            if a and act_pools.get(a):       # 中途开局：从这一幕的开幕快照里随机取一份；池子还空就从第一层开
-                pool = act_pools[a]
-                req["act_start"] = pool[int(rng.integers(len(pool)))]
+            pool = matching_snapshots(act_pools.get(a, ()), ep_arch, "_archetypes")
+            if pool:       # 没有本次四体系的开幕快照时，从第一层开局
+                picked_ast = dict(pool[int(rng.integers(len(pool)))])
+                ast_arch = picked_ast.pop("_archetypes", None)
+                if ast_arch:
+                    ep_arch, arch_kind = list(ast_arch), "act_start"
+                req["act_start"] = picked_ast
                 spec["start_act"] = a
+            if ep_arch:
+                req["archetypes"] = list(ep_arch)
+                spec["archetypes"] = list(ep_arch)
             trajs[i] = Trajectory(MODE_RUN, version, spec)
+            trajs[i].archetypes = list(ep_arch) if ep_arch else None
+            if ep_arch:
+                trajs[i].choices[f"ARCH:{arch_kind}"] += 1
             trajs[i].req = req
             if cfg.skip_easy and skip_rng.random() < cfg.skip_real_runs:
                 trajs[i].co_real = True; trajs[i].choices["SKIP_REAL_RUN"] += 1    # 完全真打的局：不跳过任何战斗（对照与校准）
@@ -717,24 +752,23 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             if cfg.run_replay_frac > 0 and "start_act" not in spec and tape_rng.random() < cfg.run_replay_frac:
                 trajs[i].tape = []
             env.send(i, req)
-        elif chain["path"] and (chain_reload() or chain["items"]):
-            spec = cur.chain_problem(chain["items"], chain["w"])
-            spec.pop("_pid", None)
-            trajs[i] = Trajectory(MODE_COMBAT, version, spec)
-            trajs[i].label_view = None
-            trajs[i].pq_v = None
-            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags}
-            if value_probe:
-                value_probe.begin(trajs[i])
-            env.send(i, trajs[i].req)
         else:
-            spec = cur.sample(progress, cfg.boss_fraction, pools, cfg.boss_real_share, (cfg.act1_fraction, cfg.act2_fraction, cfg.act3_fraction),
-                              cfg.probe_share, (cfg.act1_elite_share, cfg.act2_elite_share, cfg.act3_elite_share),
-                              solver, cfg.solver_share, cfg.mix_fraction, cfg.mix_elite_share,
-                              cfg.second_boss_share, cfg.boss_chain_share)
+            cb_arch, _ = sample_train_archetypes(arch_state["doc"], rng) if arch_state["doc"] else (list(cfg.active_archetypes or []), "static")
+            spec = None
+            if chain["path"]:
+                chain_reload()
+                if chain["items"]:
+                    spec = cur.chain_problem(chain["items"], chain["w"], archetypes=cb_arch or None)
+            if spec is None:
+                spec = cur.sample(progress, cfg.boss_fraction, pools, cfg.boss_real_share, (cfg.act1_fraction, cfg.act2_fraction, cfg.act3_fraction),
+                                  cfg.probe_share, (cfg.act1_elite_share, cfg.act2_elite_share, cfg.act3_elite_share),
+                                  solver, cfg.solver_share, cfg.mix_fraction, cfg.mix_elite_share,
+                                  cfg.second_boss_share, cfg.boss_chain_share, archetypes=cb_arch or None)
+            spec.pop("_pid", None)
             view = spec.pop("_view", None)
             pv = spec.pop("_pv", None)
             trajs[i] = Trajectory(MODE_COMBAT, version, spec)
+            trajs[i].archetypes = spec.get("archetypes")
             trajs[i].label_view = view
             trajs[i].pq_v = pv
             trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags}
@@ -814,14 +848,17 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                          "snap": t.snap, "hp0": int(o.hp), "max0": int(o.max_hp), "pots0": potions_held(o), "step0": len(t.obs)}
                         if t.snap and room_log.sample() else None)
         if o.extra and "act_start" in o.extra:
-            ast = o.extra["act_start"]
+            ast = dict(o.extra["act_start"])
+            recorded = snapshot_archetypes(ast.get("Player"), t.archetypes)
+            if recorded:
+                ast["_archetypes"] = recorded
             if ast.get("Act") in act_pools:
                 act_pools[ast["Act"]].append(ast)
         if o.extra:
             if "snapshot" in o.extra:
                 t.snap, t.view, t.snap_n = o.extra["snapshot"], deck_view(o), len(t.obs)
                 if rng.random() < cfg.probe_prob:
-                    pools.add_probe(o.act, t.snap, t.view)
+                    pools.add_probe(o.act, t.snap, t.view, archetypes=t.archetypes)
             elif "combat" in o.extra and t.snap and len(t.obs) != t.snap_n + 1:
                 # 快照只在选路线时导出：选路之后先经过事件（问号房里的事件开战、事件里回血或加最大生命等）才开打的战斗，
                 # 快照已经不是开战时的状态，不进练习池（第十三份外部评审，决策记录 206）；只收选路之后紧接着开打的
@@ -834,7 +871,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 nxt = vocab[int(o.header[17])] if c["room"] == "Boss" and not second and 0 < int(o.header[17]) < len(vocab) else None
                 # 第二个 Boss 的快照记下本幕已经打赢的第一个 Boss（单打时填进观测头部 16，与整局对齐，观测格式 15）
                 prev = next((b[0].split(":", 1)[1] for b in t.bosses if b[0].startswith(f"{c['act']}:")), None) if second else None
-                ent = pools.add(c, t.snap, t.view, second=second, next_encounter=nxt, prev_encounter=prev)
+                ent = pools.add(c, t.snap, t.view, second=second, next_encounter=nxt, prev_encounter=prev, archetypes=t.archetypes)
                 # 第三幕第一个 Boss：这一步算完价值后记到池里的这一条上（按学习潜力选题，决策记录 226）
                 t.pq_entry = ent if (cfg.boss_pq_weight and nxt) else None
                 solver.maybe_export(o.extra["combat"], t.snap)
@@ -1245,6 +1282,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 ready_obs.clear()
             if time.time() - last_check > 1.0:
                 last_check = time.time()
+                sync_archetypes()
                 if last_check - last_labels > 30:
                     last_labels = last_check
                     solver.refresh()

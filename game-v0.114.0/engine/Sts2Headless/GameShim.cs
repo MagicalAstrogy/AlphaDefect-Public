@@ -17,7 +17,7 @@ public static class GameShim
 {
     static readonly Harmony H = new("sts2headless.game");
 
-    public static void Install()
+    public static void InstallEarly()
     {
         // 命令行参数：静态构造里用 Godot 字典解析，无头下直接视为没有参数
         Prefix(typeof(CommandLineHelper), nameof(CommandLineHelper.HasArg), nameof(ReturnFalse));
@@ -35,6 +35,10 @@ public static class GameShim
         Prefix(typeof(LocManager), "ListLocalizationFiles", nameof(LocListFiles));
         Prefix(typeof(LocManager), "LoadLocCompletionFile", nameof(LocLoadCompletion));
         NoOp(typeof(LocManager), "TriggerLocaleChange");   // 只通知界面刷新文字
+    }
+
+    public static void Install()
+    {
         // Kaiser Crab Boss（Crusher / Rocket）的逻辑直接驱动战斗背景节点做动画，拿不到节点就抛异常：给一个假背景对象
         foreach (Type t in new[] { typeof(MegaCrit.Sts2.Core.Models.Monsters.Crusher), typeof(MegaCrit.Sts2.Core.Models.Monsters.Rocket) })
             GameCompat.Patch(H, GameCompat.Getter(t, "Background", "凯撒蟹的假战斗背景"), $"{t.Name}.Background",

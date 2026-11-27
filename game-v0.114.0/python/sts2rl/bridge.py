@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 
 from .features import Ragged
+from .weight_delta import REQUEST, RESPONSE, unpack_weights
 
 MAGIC = b"SLS2"
 _RAGGED_FIELDS = [f.name for f in fields(Ragged)]
@@ -119,9 +120,10 @@ def recv_frame(sock: socket.socket):
 class BridgeServer:
     """学习进程里的桥：收远程轨迹放进 put(item)（阻塞即反压），向远程发最新权重文件。stats() 给日志用。"""
 
-    def __init__(self, bind: str, port: int, token: bytes, put, weights_path: Path):
+    def __init__(self, bind: str, port: int, token: bytes, put, weights_path: Path, archetype_path: Path | None = None):
         self.token, self.put, self.weights_path = token, put, Path(weights_path)
-        self.version = -1
+        self.archetype_path = archetype_path
+        self.published = (-1, b"")
         self.lock = threading.Lock()
         self.n_traj = self.n_steps = self.n_bytes = self.n_bad = 0
         self.conns = 0
@@ -129,8 +131,9 @@ class BridgeServer:
         self.sock = socket.create_server((bind, port), reuse_port=False)
         threading.Thread(target=self._accept, daemon=True, name="bridge-accept").start()
 
-    def set_version(self, v: int) -> None:
-        self.version = v
+    def set_version(self, v: int, wire: bytes | None = None) -> None:
+        # An immutable version/payload pair is shared by all collectors, including slow readers.
+        self.published = (v, wire if wire is not None else self.weights_path.read_bytes())
 
     def stats(self) -> dict:
         with self.lock:
@@ -161,7 +164,8 @@ class BridgeServer:
             with self.lock:
                 self.conns += 1
             counted = True
-            print(f"桥：{addr[0]} 已连上（{'轨迹' if role == b'T' else '权重'}）", flush=True)
+            channel = {b"T": "轨迹", b"W": "权重", b"C": "体系课程"}.get(role, "未知")
+            print(f"桥：{addr[0]} 已连上（{channel}）", flush=True)
             if role == b"T":
                 while True:
                     try:
@@ -178,13 +182,20 @@ class BridgeServer:
                     with self.lock:
                         self.n_traj += 1; self.n_steps += int(item[2].get("len", 0)); self.n_bytes += nb; self.last_seen = time.time()
                     self.put(("traj", int(item[1]), item[2]))
+            elif role == b"C" and self.archetype_path is not None:
+                # The evaluator can rotate between two weight publications.
+                while _recv_exact(c, 1) == b"?":
+                    state = json.loads(self.archetype_path.read_text(encoding="utf-8"))
+                    c.sendall(encode(state))
             elif role == b"W":
                 while True:
                     have = struct.unpack("<q", _recv_exact(c, 8))[0]
-                    while self.version <= have:
+                    while self.published[0] <= have:
                         time.sleep(0.2)
-                    data = self.weights_path.read_bytes()
-                    c.sendall(struct.pack("<qQ", self.version, len(data)) + data)
+                    version, data = self.published
+                    c.sendall(struct.pack("<qQ", version, len(data)))
+                    c.sendall(data)
+                    del data
         except (ConnectionError, OSError) as e:
             print(f"桥：{addr[0]} 断开：{e}", flush=True)
         finally:
@@ -206,22 +217,64 @@ def _connect(host: str, port: int, token: bytes, role: bytes) -> socket.socket:
     return s
 
 
-def weights_loop(host: str, port: int, token: bytes, path: Path, stop: threading.Event, status: dict) -> None:
-    """一直从 B 取最新权重，原子地写到 path（采集进程照常读这个文件）。断线就重连。"""
-    have = -1
+def archetypes_loop(host, port, token, run_dir, character, stop, status):
+    """Keep the collector's run state in sync before actors sample their next episode."""
+    from .archetypes import _atomic_write_json, normalize_character, state_path
+    previous = None
     while not stop.is_set():
         try:
-            s = _connect(host, port, token, b"W")
-            while not stop.is_set():
-                s.sendall(struct.pack("<q", have))
-                v, n = struct.unpack("<qQ", _recv_exact(s, 16))
-                if n > MAX_FRAME:
-                    raise ValueError("权重过大")
-                data = _recv_exact(s, n)
-                tmp = path.with_suffix(".tmp")
-                tmp.write_bytes(data)
-                tmp.replace(path)
-                have = v; status["version"] = v; status["weights_t"] = time.time()
+            with _connect(host, port, token, b"C") as sock:
+                while not stop.is_set():
+                    sock.sendall(b"?")
+                    state, _ = recv_frame(sock)
+                    if normalize_character(state.get("character", "")) != normalize_character(character):
+                        raise ValueError("Collector and learner archetype characters differ")
+                    if state != previous:
+                        _atomic_write_json(state_path(run_dir), state)
+                        previous = state
+                        status["archetype_epoch"] = state["epoch"]
+                        status["archetype_phase"] = state["phase"]
+                    stop.wait(1)
+        except (OSError, ValueError, ConnectionError) as exc:
+            status["archetype_error"] = str(exc)
+            stop.wait(3)
+
+
+def weights_loop(host: str, port: int, token: bytes, path: Path, stop: threading.Event, status: dict,
+                 deltas: bool = False) -> None:
+    """一直从 B 取最新权重，原子地写到 path（采集进程照常读这个文件）。断线就重连。"""
+    have = -1
+    digest = bytes(32)
+    while not stop.is_set():
+        try:
+            with _connect(host, port, token, b"D" if deltas else b"W") as s:
+                while not stop.is_set():
+                    if deltas:
+                        s.sendall(REQUEST.pack(have, digest))
+                        v, delta, size, n, new_digest = RESPONSE.unpack(_recv_exact(s, RESPONSE.size))
+                    else:
+                        s.sendall(struct.pack("<q", have))
+                        v, n = struct.unpack("<qQ", _recv_exact(s, 16))
+                    if n > MAX_FRAME:
+                        raise ValueError("权重过大")
+                    started = time.monotonic()
+                    data = _recv_exact(s, n)
+                    if deltas:
+                        try:
+                            data = unpack_weights(data, size, new_digest, delta, path.read_bytes() if delta else None)
+                        except (OSError, ValueError, zlib.error):
+                            have, digest = -1, bytes(32)
+                            raise
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_bytes(data)
+                    tmp.replace(path)
+                    if deltas:
+                        digest = new_digest
+                        status["weight_delta"] = bool(delta)
+                    have = v
+                    status.update(version=v, weights_t=time.time(), weight_wire_bytes=n, weight_file_bytes=len(data),
+                                  weight_transfer_s=round(time.monotonic() - started, 2))
+                    del data
         except Exception as e:
             status["weights_err"] = f"{time.strftime('%H:%M:%S')} {e}"
             time.sleep(3)

@@ -58,7 +58,13 @@ public static class RewardsFlow
         get
         {
             if (_noDownside != null) return _noDownside;
-            var path = AppContext.GetData("Sts2NoDownsideRelics") as string ?? "no_downside_relics.txt";
+            var path = Environment.GetEnvironmentVariable("STS2_NO_DOWNSIDE_RELICS");
+            if (string.IsNullOrEmpty(path))
+            {
+                var cfg = AppContext.GetData("Sts2NoDownsideRelics") as string;
+                var besideVocab = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(Vocab.DefaultPath)) ?? ".", "no_downside_relics.txt");
+                path = cfg != null && File.Exists(cfg) ? cfg : File.Exists(besideVocab) ? besideVocab : cfg ?? "no_downside_relics.txt";
+            }
             try
             {
                 _noDownside = File.ReadAllLines(path).Select(l => l.Trim()).Where(l => l.Length > 0 && !l.StartsWith('#')).ToHashSet();
