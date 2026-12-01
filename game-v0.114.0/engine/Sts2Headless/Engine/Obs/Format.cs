@@ -109,6 +109,8 @@ public sealed partial class Observation
     /// （新列 14–19，战斗内、战斗外各自编号，写在 _cy 里）；帧头不扩。reset 带 "obs_format": 29 可要；各角色默认格式另定（FormatFor）。
     /// </summary>
     public const int FormatAll = 29;
+    /// <summary>Forestcraft observations include card component states and conditional play previews.
+    /// For an amulet, the orb's auxiliary ID is its displayed card and features 4–5 are its upgrade level and super-evolution flag.</summary>
     public const int FormatShadowverse = 30;
     public const int TokFeats29 = 30, CandFeats29 = 20, CandFeats26 = 14;
     public static int? FormatOverride;
@@ -116,7 +118,7 @@ public sealed partial class Observation
     /// 格式 23 由格式 21 分出，不含格式 22，所以 V22 只在格式 22、28 为真；格式 22 里猎人也用的荆棘与凋萎看 V22T。
     /// 格式 24–28 含格式 23（V23 为真）；格式 25–28 含格式 24（V24 为真）；格式 26–28 含格式 25、26 的内容（V25、V26 为真）；V27 在格式 27、28 为真；
     /// 格式 28 = 格式 27 + 格式 22（V22 与 V23–V27 都为真）。</summary>
-    static bool V20, V21, V22, V23, V24, V25, V26, V27, V29;
+    static bool V20, V21, V22, V23, V24, V25, V26, V27, V29, V30;
     /// <summary>
     /// v0.113.0 的观测修正（2026-11-13，游戏更新v0.113.0/观测独立核查.md）：格式 19–23 与 25 都打开，格式 24 不打开（冻结成 Fool 第一批检查点用的帧）。
     /// 内容见 观测格式.md 四之七：瓦皮在格挡之前替玩家挨打、我方宠物的能力放我方区域且不输出招式、瓦皮遗物的最大生命与休息处“恢复”、浴巾浴袍进休息回血、

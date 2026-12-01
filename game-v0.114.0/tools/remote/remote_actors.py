@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import multiprocessing as mp
 import os
@@ -28,7 +29,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "python"))
 
 from sts2rl.actor import run_actor  # noqa: E402
-from sts2rl.bridge import archetypes_loop, load_token, traj_loop, weights_loop  # noqa: E402
+from sts2rl.bridge import archetypes_loop, load_token, traj_loop, trajectory_revision, weights_loop  # noqa: E402
 from sts2rl.config import TrainConfig  # noqa: E402
 from sts2rl.resources import start_sampler  # noqa: E402
 
@@ -40,27 +41,54 @@ def main() -> None:
     ap.add_argument("--host", required=True)
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--token-file", required=True)
-    ap.add_argument("--actors", type=int, default=10)
-    ap.add_argument("--envs", type=int, default=20)
+    ap.add_argument("--actors", type=int, help="Number of actor processes (default 1 on a TPU, otherwise 10)")
+    ap.add_argument("--envs", type=int,
+                    help="Games per actor. A single TPU defaults to the learner's total game count. Other devices default to 20.")
     ap.add_argument("--rank0", type=int, default=100)
     # 本机权重文件（采集进程与评测读它）：同一台机器上同时有两条训练线的采集时各用各的（储君为 /dev/shm/sts2rl_regent.pt）；默认同原来
     ap.add_argument("--weights", default="")
-    ap.add_argument("--device", choices=("cpu", "cuda", "auto"), default="auto")
+    ap.add_argument("--device", choices=("cpu", "cuda", "tpu", "auto"), default="auto",
+                    help="On a single TPU chip one PyTorch/XLA process batches observations from --envs host engines")
     ap.add_argument("--actor-threads", type=int)
     ap.add_argument("--weight-deltas", action="store_true", help="Use the collector relay's lossless weight updates")
+    ap.add_argument("--weight-port", type=int, help="Preferred weight-only port on --host, with --port as fallback")
+    ap.add_argument("--weight-codec", choices=("zlib", "zstd"), default="zlib",
+                    help="Prefer shuffled zstd weight deltas when both endpoints support them")
+    ap.add_argument("--trajectory-compression-level", type=int, choices=range(10),
+                    help="zlib compression level for outgoing trajectories (default 6 on TPU, 1 otherwise)")
+    ap.add_argument("--verify-native-revision", action="store_true",
+                    help="Verify the native engine revision when the Downfall course comes from the learner")
     a = ap.parse_args()
+    if a.trajectory_compression_level is None:
+        a.trajectory_compression_level = 6 if a.device == "tpu" else 1
+    if a.actors is None:
+        a.actors = 1 if a.device == "tpu" else 10
+    if a.actors < 1:
+        ap.error("--actors must be positive")
+    if a.device == "tpu":
+        if a.actors != 1:
+            ap.error("A single-chip TPU has one PJRT owner. Use --actors 1 and set parallel games with --envs")
+        if importlib.util.find_spec("torch_xla") is None:
+            ap.error("--device tpu requires a matching PyTorch and torch-xla[tpu] installation")
+        if os.environ.setdefault("PJRT_DEVICE", "TPU").upper() != "TPU":
+            ap.error("--device tpu requires PJRT_DEVICE=TPU")
     run_dir = Path(a.run_dir).expanduser(); run_dir.mkdir(parents=True, exist_ok=True)
     cfg = TrainConfig.from_args(["--config", a.config, "--run-dir", str(run_dir)])
+    if a.envs is None:
+        a.envs = cfg.actors * cfg.envs_per_actor if a.device == "tpu" else 20
+    if a.envs < 1:
+        ap.error("--envs must be positive")
     cfg.actors, cfg.envs_per_actor, cfg.room_log = a.actors, a.envs, 0.0
     import torch
     cfg.actor_device = ("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device
     if a.actor_threads is not None:
         cfg.actor_threads = a.actor_threads
     token = load_token(a.token_file)
+    native_revision = trajectory_revision() if cfg.downfall_full_run or a.verify_native_revision else None
     shm = Path("/dev/shm") if Path("/dev/shm").exists() else run_dir
     weights = Path(a.weights) if a.weights else shm / "sts2rl_remote.pt"
     stop_t = threading.Event()
-    status: dict = {"started": time.time(), "host": a.host, "actors": a.actors, "envs": a.envs}
+    status: dict = {"started": time.time(), "host": a.host, "actors": a.actors, "envs": a.envs, "device": cfg.actor_device}
     quit_ = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: quit_.set())
     signal.signal(signal.SIGINT, lambda *_: quit_.set())
@@ -68,6 +96,7 @@ def main() -> None:
         threading.Thread(target=archetypes_loop, args=(a.host, a.port, token, run_dir, cfg.character, stop_t, status),
                          daemon=True).start()
     threading.Thread(target=weights_loop, args=(a.host, a.port, token, weights, stop_t, status, a.weight_deltas),
+                     kwargs={"direct_port": a.weight_port, "codec": a.weight_codec},
                      daemon=True).start()
     print("等第一份权重…", flush=True)
     while "version" not in status or (cfg.rolling_archetypes and "archetype_epoch" not in status):
@@ -80,7 +109,8 @@ def main() -> None:
     # 本机队列只当缓冲（约 0.25 批）：B 那边的队列满了会反压到这里，囤多了只会让轨迹变旧、在 B 上被当作过旧丢掉
     q = ctx.Queue(maxsize=max(64, int(0.25 * cfg.batch_steps / cfg.queue_item_steps)))
     stop = ctx.Event()
-    threading.Thread(target=traj_loop, args=(a.host, a.port, token, q, stop_t, status), daemon=True).start()
+    threading.Thread(target=traj_loop, args=(a.host, a.port, token, q, stop_t, status, a.trajectory_compression_level),
+                     kwargs={"native_revision": native_revision}, daemon=True).start()
     procs: dict[int, mp.Process] = {}
 
     def spawn(r: int) -> None:

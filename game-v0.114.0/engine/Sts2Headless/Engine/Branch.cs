@@ -132,11 +132,15 @@ public static class Branch
             var act = s.Acts[i];
             var rs = (RoomSet)roomsF.GetValue(act)!;
             bool second = rs.HasSecondBoss;
+            var assignedBoss = HeadlessRun.ShadowverseBossesEnabled ? act.BossEncounter : null;
+            var assignedSecond = HeadlessRun.ShadowverseBossesEnabled ? act.SecondBossEncounter : null;
             rs.events.Clear(); rs.normalEncounters.Clear(); rs.eliteEncounters.Clear();
             rs.eventsVisited = rs.normalEncountersVisited = rs.eliteEncountersVisited = rs.bossEncountersVisited = 0;
             var r6 = new Rng(Mix(salt, 500 + (ulong)i));
             act.GenerateRooms(r6, s.UnlockState, s.Players.Count > 1);
-            if (second) act.SetSecondBossEncounter(r6.NextItem(act.AllBossEncounters.Where(e => e.Id != act.BossEncounter.Id)));
+            if (assignedBoss != null) act.SetBossEncounter(assignedBoss);
+            if (assignedSecond != null) act.SetSecondBossEncounter(assignedSecond);
+            else if (second) act.SetSecondBossEncounter(r6.NextItem(act.AllBossEncounters.Where(e => e.Id != act.BossEncounter.Id)));
             regen++;
         }
         info["regenerated_acts"] = regen;

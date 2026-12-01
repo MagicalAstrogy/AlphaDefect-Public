@@ -1,6 +1,7 @@
 """Run against the built v0.114.0 engine with PYTHONPATH=python."""
 import itertools
 import json
+import os
 import threading
 from contextlib import nullcontext
 from pathlib import Path
@@ -49,6 +50,217 @@ def hand_size(o):
     return np.count_nonzero((o.tok_ints[:, 0] == TokenKind.CARD) & (o.tok_ints[:, 2] == Zone.HAND))
 
 
+def test_actor_engine_recycles_only_on_new_episode():
+    from sts2env import VecEnv
+    from sts2env.protocol import Obs
+
+    if not Path("/proc/self/status").is_file():
+        pytest.skip("Linux process memory accounting")
+    limited, reference = VecEnv(1, recycle_anon_mib=1), VecEnv(1)
+    envs = (limited, reference)
+
+    def receive():
+        observations = []
+        for env in envs:
+            [(index, obs)] = env.recv_ready(timeout=30)
+            assert index == 0 and isinstance(obs, Obs)
+            observations.append(obs)
+        for field in ("header", "tok_ints", "tok_feats", "tok_priv", "cand_ints", "cand_feats"):
+            np.testing.assert_array_equal(getattr(observations[0], field), getattr(observations[1], field))
+        return observations[0]
+
+    try:
+        original = [env.envs[0]._proc.p.pid for env in envs]
+        for n, seed in enumerate(("RECYCLE-FIRST", "RECYCLE-NEXT")):
+            spec = fixture_spec(["FOREST_DEFENSE"] * 8, seed=seed)
+            for env in envs:
+                env.send(0, {"op": "reset", "mode": "combat", "spec": spec, "privileged": True})
+            obs = receive()
+            pids = [env.envs[0]._proc.p.pid for env in envs]
+            assert (pids[0] != original[0]) == bool(n) and pids[1] == original[1]
+            for _ in range(4):
+                if obs.done or not obs.num_actions:
+                    break
+                for env in envs:
+                    env.send_step(0, 0)
+                obs = receive()
+                assert [env.envs[0]._proc.p.pid for env in envs] == pids
+    finally:
+        for env in envs:
+            env.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX simulator pipes and signals")
+def test_asynchronous_reset_keeps_other_simulators_running():
+    import signal
+    from sts2env import EngineError, VecEnv
+
+    spec = fixture_spec(["FOREST_DEFENSE"] * 8, seed="FOREST-PIPE")
+    request = {"op": "reset", "mode": "combat", "spec": spec}
+    # Padding precedes the real JSON, so parsing a matching native frame also verifies complete delivery.
+    large = {"padding": "妖" * 400_000, **request}
+    with VecEnv(2, labels=True) as env:
+        slow = env.envs[0]._proc.p
+        expired = threading.Event()
+
+        def release_slow():
+            expired.set()
+            if slow.poll() is None:
+                os.kill(slow.pid, signal.SIGCONT)
+
+        watchdog = threading.Timer(20, release_slow)
+        watchdog.start()
+        try:
+            os.kill(slow.pid, signal.SIGSTOP)
+            env.send(0, large)
+            env.send(1, request)
+            fast, = env.recv_ready(timeout=15)
+            assert fast[0] == 1 and not expired.is_set() and env.pending == {0}
+            os.kill(slow.pid, signal.SIGCONT)
+            resumed, = env.recv_ready(timeout=15)
+            assert resumed[0] == 0 and not env.pending and resumed[1].labels == fast[1].labels
+            for field in ("header", "tok_ints", "tok_feats", "tok_priv", "cand_ints", "cand_feats"):
+                np.testing.assert_array_equal(getattr(resumed[1], field), getattr(fast[1], field))
+
+            os.kill(slow.pid, signal.SIGSTOP)
+            env.send(0, large)
+            slow.kill()
+            failed, = env.recv_ready(timeout=5)
+            assert failed[0] == 0 and isinstance(failed[1], EngineError) and not env.pending
+            assert slow.wait(timeout=2) is not None and env.envs[0]._proc.p.pid != slow.pid
+            env.send(0, request)
+            replaced, = env.recv_ready(timeout=15)
+            assert replaced[0] == 0 and replaced[1].labels == fast[1].labels
+        finally:
+            watchdog.cancel()
+            if slow.poll() is None:
+                os.kill(slow.pid, signal.SIGCONT)
+
+
+def test_padded_actor_preserves_legal_actions_values_and_shaping(engine, monkeypatch):
+    import torch
+    from sts2rl.model import ModelConfig, PolicyValueNet
+    from sts2rl import features
+    from sts2rl.features import deck_view
+    from sts2rl.tpu_actor import padded_batch
+
+    combat = engine.reset_combat(fixture_spec(["FOREST_DEFENSE"] * 8))
+    event = engine.reset_run(FORESTCRAFT_ID, 0, "TPU-PAD", archetypes=FOCUS)
+    monkeypatch.setattr(features, "ATTEND", True)
+    net = PolicyValueNet(ModelConfig(d=32, heads=4, layers=1, n_zones=19, macro_attend=True,
+                                     oracle=True, future_content=True, value_hl=True, recycle=True)).eval()
+    with torch.no_grad():
+        for observations, modes in (([event], [1]), ([combat, event, deck_view(event)], [0, 1, 1])):
+            b = collate_ragged(Ragged.from_obs(observations, np.array(modes)), attend=True)
+            raw = net.forward_phi(b.to("cpu"))
+            padded = padded_batch(b, 4).to("cpu")
+            output = net.forward_phi(padded | {"padded_actor": True})
+            count = len(observations)
+            torch.testing.assert_close(output[0][:count, :b.width], raw[0], atol=1e-5, rtol=1e-5)
+            assert output[0][:count, b.width:].isneginf().all()
+            for actual, expected in zip(output[1:], raw[1:]):
+                torch.testing.assert_close(actual[:count], expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(os.environ.get("STS2_TEST_TPU") != "1", reason="requires a physical PJRT TPU")
+def test_tpu_encounter_pool_accumulation(engine, tmp_path):
+    import copy
+    import torch
+    from sts2rl.model import ModelConfig, PolicyValueNet
+    from sts2rl.tpu_actor import open_tpu, TpuActorInference
+
+    device = open_tpu(tmp_path)
+    obs = engine.reset_run(FORESTCRAFT_ID, 10, "TPU-ENC-REGRESSION", archetypes=FOCUS, oracle=True)
+    states = Ragged.from_obs([obs, obs], np.ones(2, dtype=np.int64))
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        torch.manual_seed(30)
+        cpu = PolicyValueNet(ModelConfig(d=64, heads=4, layers=2, n_zones=19, oracle=True)).eval()
+        for emb in (cpu.enc_next, cpu.enc_bag, cpu.enc_seen):
+            emb.weight.normal_(std=0.2)
+        raw = collate_ragged(states)
+        assert np.count_nonzero(raw.enc_dst == raw.glob_tok[0]) > 1
+        expected = cpu.forward_phi(raw.to("cpu"))
+        actor = TpuActorInference(copy.deepcopy(cpu).to(device), device)
+        actor.weights_loaded()
+        actual = actor.forward(states)
+        assert torch.equal(torch.isfinite(actual[0]), torch.isfinite(expected[0]))
+        for reference, output in zip(expected, actual):
+            torch.testing.assert_close(output, reference, atol=2e-4, rtol=2e-4)
+
+
+def test_remote_tpu_uses_learner_game_count_by_default(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+
+    script = Path(__file__).resolve().parents[2] / "tools/remote/remote_actors.py"
+    spec = importlib.util.spec_from_file_location("forestcraft_remote_actors", script)
+    remote = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(remote)
+    config = tmp_path / "learner.json"
+    config.write_text(json.dumps({"actors": 8, "envs_per_actor": 30}))
+    load_config = TrainConfig.from_args
+    loaded = []
+
+    def capture_config(argv):
+        loaded.append(load_config(argv))
+        return loaded[-1]
+
+    class ShapeConfigured(Exception):
+        pass
+
+    def before_connect(_):
+        raise ShapeConfigured
+
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: True if name == "torch_xla" else find_spec(name))
+    monkeypatch.setattr(TrainConfig, "from_args", staticmethod(capture_config))
+    monkeypatch.setattr(remote, "load_token", before_connect)
+    monkeypatch.setenv("PJRT_DEVICE", "TPU")
+    for device, override, expected in (("tpu", [], (1, 240)), ("tpu", ["--envs", "200"], (1, 200)), ("cpu", [], (10, 20))):
+        monkeypatch.setattr(sys, "argv", [str(script), "--config", str(config), "--run-dir", str(tmp_path),
+                                        "--host", "127.0.0.1", "--port", "1", "--token-file", "unused",
+                                        "--device", device, *override])
+        with pytest.raises(ShapeConfigured):
+            remote.main()
+        assert (loaded[-1].actors, loaded[-1].envs_per_actor) == expected
+
+
+def test_ppo_head_routes_and_empty_vectors(engine):
+    import torch
+    from sts2rl.model import ModelConfig, PolicyValueNet
+    from sts2rl.train import minibatches
+
+    combat = engine.reset_combat(fixture_spec(["FOREST_DEFENSE"] * 8))
+    event = engine.reset_run(FORESTCRAFT_ID, 0, "HEAD-ROUTES", archetypes=FOCUS)
+    data = Ragged.from_obs([combat, event, combat], mode=np.array([0, 1, 0]))
+    net = PolicyValueNet(ModelConfig(d=32, layers=1, heads=4, n_zones=19, value_hl=True, hl_detach=True))
+    for indices in (np.array([2, 1, 0]), np.array([0, 2]), np.array([1])):
+        _, b = next(minibatches(data, indices, len(indices), torch.device("cpu"), packed=True))
+        assert b["macro"].tolist() == [i == 1 for i in indices]
+        for group, mask in (("step", b["macro"]), ("cand", b["macro"][b["cand_step"]])):
+            assert torch.equal(b[group + "_combat_rows"], (~mask).nonzero().flatten())
+            assert torch.equal(b[group + "_macro_rows"], mask.nonzero().flatten())
+        assert b["orc_step"].numel() == 0 and b["orc_step"].stride() == (1,)
+        fallback = {k: v for k, v in b.items() if not k.endswith(("_combat_rows", "_macro_rows"))}
+        def evaluate(batch):
+            net.zero_grad(set_to_none=True)
+            logits, value, _, extra = net.forward_all(batch)
+            loss = logits[torch.isfinite(logits)].sum() + value.sum() + extra["hl_logits"].square().mean()
+            loss.backward()
+            grads = {k: p.grad.clone() for k, p in net.named_parameters() if p.grad is not None}
+            return logits.detach(), value.detach(), grads
+        logits, value, grads = evaluate(fallback)
+        actual_logits, actual_value, actual_grads = evaluate(b)
+        assert torch.equal(logits, actual_logits) and torch.equal(value, actual_value)
+        assert grads.keys() == actual_grads.keys() and all(torch.equal(g, actual_grads[k]) for k, g in grads.items())
+    for detach in (True, False):
+        net.cfg.hl_detach = detach
+        net.zero_grad(set_to_none=True)
+        net.forward_all(b)[3]["hl_logits"][:, 0].sum().backward()
+        assert (net.id_emb.weight.grad is None) == detach
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in net.value_hl_m.parameters())
+
+
 def test_practice_result_uses_native_combat_victory(engine):
     from sts2env.protocol import parse
 
@@ -77,8 +289,9 @@ def test_full_run_can_collect_rewards_and_continue(engine, case):
         assert not obs.done and not obs.stuck and 0 <= action < obs.num_actions
         obs = engine.step(action)
     action = case["actions"][-1]
-    if case["case"] == "countdown_victory":
-        assert obs.cand_ints[action, 0] == A.END_TURN
+    victory_actions = {"countdown_victory": A.END_TURN, "distributed_attack_after_draw": A.PLAY_CARD}
+    if case["case"] in victory_actions:
+        assert obs.cand_ints[action, 0] == victory_actions[case["case"]]
         wins = obs.header[12]
         obs = engine.step(action)
         assert obs.header[12] == wins + 1 and obs.decision == DecisionKind.REWARDS
@@ -92,6 +305,90 @@ def test_full_run_can_collect_rewards_and_continue(engine, case):
     obs = choose(engine, obs, A.PICK_CARD_REWARD)
     assert obs.decision == DecisionKind.REWARDS
     assert choose(engine, obs, A.LEAVE).decision == DecisionKind.MAP
+
+
+def test_glade_ward_finishes_the_queen_and_starts_aeonglass(engine):
+    case = json.loads((Path(__file__).parent / "fixtures/forestcraft_glade_boss_pair.json").read_text())
+    spec = case["spec"]
+    obs = engine.reset_combat(spec)
+    for action in case["actions"][:-1]:
+        assert not obs.stuck and not obs.done and action < obs.num_actions
+        obs = engine.step(action)
+    action = case["actions"][-1]
+    assert "GLADE_FRAGRANTWOOD_WARD" in obs.labels[action]
+    won = obs.combats_won
+    bosses = tuple(obs.header[16:18])
+    obs = engine.step(action)
+    assert obs.in_combat and not obs.stuck and not obs.done and obs.num_actions > 0
+    assert obs.combats_won == won + 1 and obs.header[23] == 1 and tuple(obs.header[16:18]) == bosses
+
+    def pass_turns(frame):
+        for _ in range(100):
+            if frame.done or frame.stuck:
+                break
+            action = next((i for i in range(frame.num_actions)
+                           if frame.cand_ints[i, 0] in (A.END_TURN, A.CONFIRM_SELECTION)), 0)
+            frame = engine.step(action)
+        assert frame.done and not frame.stuck and not frame.victory
+        return frame
+
+    assert pass_turns(obs).header[23] == 1
+    assert pass_turns(engine.reset_combat({**spec, "hp": 1})).header[23] == 0
+
+
+def test_eradicating_arrow_finishes_aeonglass_and_starts_test_subject(engine):
+    from sts2env.protocol import parse
+
+    case = json.loads((Path(__file__).parent / "fixtures/forestcraft_arrow_boss_pair.json").read_text())
+    arrow = case.pop("arrow")
+    engine._proc.send(dict(op="reset", mode="combat", labels=True, keep_top=True, **case))
+    obs = parse(engine._proc.recv())
+    assert obs.hp == 88 and "ERADICATING_ARROW" in obs.labels[arrow]
+    wins, bosses = obs.combats_won, tuple(obs.header[16:18])
+    obs = engine.step(arrow)
+    assert obs.in_combat and obs.hp == 33 and not obs.stuck and not obs.done
+    assert obs.combats_won == wins + 1 and obs.header[23] == 1 and tuple(obs.header[16:18]) == bosses
+    # The second boss can still defeat the player after the first boss's native reward resolves.
+    for _ in range(10):
+        if obs.done or obs.stuck:
+            break
+        action = next((i for i, row in enumerate(obs.cand_ints) if row[0] in (A.END_TURN, A.CONFIRM_SELECTION)), 0)
+        obs = engine.step(action)
+    assert obs.done and not obs.stuck and not obs.victory and obs.hp == 0 and obs.header[23] == 1
+
+
+def test_lycoris_victory_releases_first_boss_rewards(engine):
+    case = json.loads((Path(__file__).parent / "fixtures/forestcraft_lycoris_boss.json").read_text())
+    obs = engine.reset_run(FORESTCRAFT_ID, 10, case["seed"], snapshots=True, route_summary=True,
+                           loop_cut=True, stall_turns=25, archetypes=FOCUS, replay=case["actions"][:-1])
+    action = case["actions"][-1]
+    assert obs.act == 0 and obs.floor == 17 and obs.cand_ints[action, 0] == A.END_TURN
+    wins = obs.combats_won
+    obs = engine.step(action)
+    assert obs.combats_won == wins + 1 and obs.decision == DecisionKind.REWARDS and not obs.done
+    obs = choose(engine, obs, A.TAKE_REWARD, "卡牌奖励")
+    assert obs.decision == DecisionKind.CARD_REWARD
+    obs = choose(engine, obs, A.PICK_CARD_REWARD)
+    assert obs.decision == DecisionKind.REWARDS
+    obs = choose(engine, obs, A.LEAVE)
+    assert obs.act == 1 and obs.decision == DecisionKind.MAP and not obs.done
+
+
+def test_final_boss_rewards_and_ending_after_moelle(engine):
+    case = json.loads((Path(__file__).parent / "fixtures/forestcraft_final_room.json").read_text())
+    obs = engine.reset_run(FORESTCRAFT_ID, 10, case["seed"], snapshots=True, route_summary=True,
+                           loop_cut=True, stall_turns=25, archetypes=FOCUS, replay=case["actions"][:-1])
+    assert obs.floor == 49 and obs.decision == DecisionKind.CARD_SELECT
+    wins = obs.header[12]
+    action = case["actions"][-1]
+    assert obs.cand_ints[action, 0] == A.SELECT_CARD
+    obs = engine.step(action)
+    assert obs.header[12] == wins + 1 and obs.decision == DecisionKind.REWARDS and obs.hp == 41
+    obs = choose(engine, obs, A.LEAVE)
+    for _ in range(3):
+        assert obs.decision == DecisionKind.EVENT and obs.num_actions == 1 and not obs.done
+        obs = engine.step(0)
+    assert obs.done and obs.victory and not obs.stuck
 
 
 def test_amulet_reservation_and_clone(engine):
@@ -229,6 +526,23 @@ def test_snapshot_replays_preserve_pool(engine, tmp_path):
     engine.reset_run(FORESTCRAFT_ID, 0, "ACT-REPLAY", archetypes=FOCUS,
                      act_start={"Act": 1, "Player": snapshot, "History": "[]", "Events": "[]"})
     assert json.loads(engine.player()["snapshot"])["archetype_run_data"] == data
+
+
+def test_run_identity_lifetime_and_saved_slot():
+    with Sts2Env() as env:
+        first = env.reset_run(FORESTCRAFT_ID, 10, "FOREST-IDENTITIES", archetypes=FOCUS)
+        original = env.snapshot(0)
+        expected = env.step(0)
+        for _ in range(12):
+            env.reset_run(FORESTCRAFT_ID, 10, "FOREST-IDENTITIES", archetypes=FOCUS)
+        # Clone counts the live gameplay graph, including RitsuLib's model identity tables.
+        # A retained starting deck adds over 1,100 reachable objects per reset on v0.114.
+        assert env.snapshot(1)["objects"] < original["objects"] * 1.1
+        restored = env.restore(0)
+        assert restored.decision == first.decision
+        actual = env.step(0)
+        for field in ("header", "tok_ints", "tok_feats", "cand_ints", "cand_feats"):
+            np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
 
 
 def test_config_and_sampling(tmp_path):
@@ -465,6 +779,103 @@ def test_evaluator_commits_real_fixed_seed_results(tmp_path, monkeypatch):
             worker.join()
 
 
+def test_trajectory_compression_preserves_learner_frames(engine, tmp_path):
+    import queue
+    from sts2rl.bridge import BridgeServer, encode, traj_loop
+
+    obs = engine.reset_combat(fixture_spec(["FOREST_DEFENSE"] * 8))
+    item = ("traj", 600, {"len": 12, "ragged": Ragged.from_obs([obs] * 12), "values": np.arange(12, dtype=np.float32)})
+    wire = encode(item)
+    received = queue.Queue()
+    token = bytes(range(32))
+    bridge = BridgeServer("127.0.0.1", 0, token, received.put, tmp_path / "weights")
+    try:
+        for level in (1, 6):
+            messages, stop, status = queue.Queue(), threading.Event(), {}
+            messages.put(item)
+            args = ("127.0.0.1", bridge.sock.getsockname()[1], token, messages, stop, status)
+            worker = threading.Thread(target=traj_loop, args=args if level == 1 else (*args, level), daemon=True)
+            worker.start()
+            try:
+                assert encode(received.get(timeout=8)) == wire
+            finally:
+                stop.set()
+                worker.join(3)
+            assert not worker.is_alive() and status["trajectory_compression_level"] == level
+            size = len(encode(item, compression_level=level))
+            assert status["sent"] == 1 and status["sent_mb"] * 2**20 == size
+            if level == 6:
+                assert size < len(wire)
+    finally:
+        bridge.sock.close()
+
+
+def test_trajectory_revision_tracks_the_boss_mod_in_the_actor_game_directory(tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    from sts2env import env
+    from sts2rl.bridge import trajectory_revision
+
+    engine = tmp_path / "Sts2Headless.dll"
+    engine.write_bytes(b"engine")
+    monkeypatch.setattr(env, "DEFAULT_DLL", engine)
+    monkeypatch.setattr(env, "DEFAULT_GAME_DIR", tmp_path / "default-game")
+    monkeypatch.delenv("STS2_GAME_DIR", raising=False)
+    assert trajectory_revision() == sha256(b"engine").hexdigest()
+
+    game = tmp_path / "collector-game"
+    mod = game / "mods" / "shadowversebydmod" / "shadowversebydmod.dll"
+    mod.parent.mkdir(parents=True)
+    mod.write_bytes(b"original")
+    monkeypatch.setenv("STS2_GAME_DIR", str(game))
+    original = trajectory_revision()
+    mod.write_bytes(b"fixed")
+    fixed = trajectory_revision()
+    assert fixed != original
+    assert fixed == trajectory_revision()
+    engine.write_bytes(b"new-engine")
+    assert trajectory_revision() != fixed
+
+
+@pytest.mark.parametrize(("sampler_revision", "learner_revision", "accepted"), [
+    ("a" * 64, "a" * 64, True),
+    ("a" * 64, "b" * 64, False),
+    (None, "a" * 64, False),
+    ("a" * 64, None, False),
+])
+def test_whole_run_trajectories_require_a_matching_native_revision(tmp_path, sampler_revision, learner_revision, accepted):
+    import queue
+    import time
+    from sts2rl.bridge import BridgeServer, traj_loop
+
+    msg = ("traj", 900, {"len": 1})
+    received, outgoing = queue.Queue(), queue.Queue()
+    outgoing.put(msg)
+    stop, status = threading.Event(), {}
+    token = bytes(range(32))
+    bridge = BridgeServer("127.0.0.1", 0, token, received.put, tmp_path / "weights", native_revision=learner_revision)
+    worker = threading.Thread(target=traj_loop,
+                              args=("127.0.0.1", bridge.sock.getsockname()[1], token, outgoing, stop, status),
+                              kwargs={"native_revision": sampler_revision}, daemon=True)
+    worker.start()
+    try:
+        if accepted:
+            assert received.get(timeout=5) == msg
+        else:
+            deadline = time.monotonic() + 5
+            while bridge.stats()["remote_bad"] == 0 and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert bridge.stats()["remote_bad"] == 1
+            assert received.empty()
+            if sampler_revision is not None:
+                assert outgoing.get_nowait() == msg
+    finally:
+        stop.set()
+        worker.join(2)
+        bridge.sock.close()
+    assert not worker.is_alive()
+
+
 def test_collector_follows_the_learner_curriculum(tmp_path):
     import time
     from sts2rl.archetypes import state_path
@@ -495,6 +906,91 @@ def test_collector_follows_the_learner_curriculum(tmp_path):
         stop.set()
         worker.join(timeout=5)
         bridge.sock.close()
+
+
+def test_mixed_device_assignment_only_changes_the_selected_local_actors():
+    cfg = TrainConfig.for_character(FORESTCRAFT_ID)
+    cfg.actors, cfg.actor_device = 8, "cuda"
+    assert all(cfg.for_local_actor(r) is cfg for r in range(8))
+    cfg.local_cpu_actors, cfg.local_cpu_actor_threads = 2, 2
+    assert all(cfg.for_local_actor(r) is cfg for r in range(6))
+    for r in (6, 7):
+        assert (cfg.for_local_actor(r).actor_device, cfg.for_local_actor(r).actor_threads) == ("cpu", 2)
+    assert cfg.actor_device == "cuda"
+    cfg.local_cpu_actors = 9
+    with pytest.raises(ValueError):
+        cfg.for_local_actor(0)
+
+
+def test_core_reservation_keeps_visible_siblings_together(tmp_path):
+    from sts2rl.affinity import partition_cores
+
+    for cpu, package, core in ((2, 0, 0), (7, 0, 0), (9, 1, 0), (13, 1, 0), (15, 1, 1)):
+        directory = tmp_path / f"cpu{cpu}" / "topology"
+        directory.mkdir(parents=True)
+        (directory / "physical_package_id").write_text(str(package))
+        (directory / "core_id").write_text(str(core))
+    assert partition_cores(iter([2, 7, 9, 13, 15]), 2, tmp_path) == ([9, 13, 15], [2, 7])
+    with pytest.raises(ValueError):
+        partition_cores([2, 7], 1, tmp_path)
+
+
+def test_numactl_learner_and_spawned_worker_have_disjoint_masks(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from sts2rl import affinity
+
+    if not shutil.which("numactl") or not hasattr(os, "sched_getaffinity"):
+        pytest.skip("Linux numactl integration")
+    cpus = os.sched_getaffinity(0)
+    try:
+        learner, samplers = affinity.partition_cores(cpus, 1)
+    except ValueError:
+        pytest.skip("This test requires two physical cores")
+    probe = tmp_path / "worker.py"
+    probe.write_text("""
+import json, multiprocessing, os, subprocess, sys
+from sts2rl.affinity import local_process
+
+def report(connection):
+    child = subprocess.check_output([sys.executable, "-c", "import json,os;print(json.dumps(sorted(os.sched_getaffinity(0))))"])
+    connection.send([sorted(os.sched_getaffinity(0)), json.loads(child)])
+
+if __name__ == "__main__":
+    context = multiprocessing.get_context("spawn")
+    incoming, outgoing = context.Pipe(duplex=False)
+    worker = local_process(context, report, (outgoing,), daemon=False)
+    worker.start()
+    assert incoming.poll(15)
+    result = incoming.recv()
+    worker.join(15)
+    assert worker.exitcode == 0
+    print(json.dumps([sorted(os.sched_getaffinity(0)), *result]))
+""")
+    response = subprocess.check_output([sys.executable, affinity.__file__, "--reserve-cores", "1", "--", sys.executable, str(probe)],
+                                       timeout=40)
+    assert json.loads(response) == [learner, samplers, samplers]
+
+
+def test_small_cpu_attention_groups_preserve_rows_and_mask_widths():
+    from sts2rl.features import MIN_GROUPED, _groups
+
+    widths = np.array([0, 56, 4, 1, 3, 40, 2, 1])
+    groups = _groups(widths, 56, group_small_cpu_batches=True)
+    assert [(indices.tolist(), width) for indices, width in groups] == [
+        ([0, 2, 3, 4, 6, 7], 4), ([1, 5], 56),
+    ]
+    # The default layout and small batches with little padding each use one pass.
+    assert len(_groups(widths, 56)) == 1
+    assert len(_groups(np.array([49, 52, 48, 50]), 52, True)) == 1
+    empty_rows = _groups(np.array([0, 0, 0, 64]), 64, True)
+    assert [(ids.tolist(), width) for ids, width in empty_rows] == [([0, 1, 2], 1), ([3], 64)]
+    long_batch = np.resize(widths, MIN_GROUPED)
+    expected = _groups(long_batch, 56)
+    actual = _groups(long_batch, 56, True)
+    assert [(ids.tolist(), width) for ids, width in actual] == [(ids.tolist(), width) for ids, width in expected]
 
 
 def test_remote_actor_weights_match_published_version(tmp_path):
@@ -529,14 +1025,18 @@ def test_remote_actor_weights_match_published_version(tmp_path):
         bridge.sock.close()
 
 
-def test_relay_weight_delta_and_full_recovery(tmp_path):
+@pytest.mark.parametrize("codec", ["zlib", "zstd"])
+def test_relay_weight_delta_and_full_recovery(tmp_path, codec):
     import asyncio
     import hashlib
     import importlib.util
     import os
     from pathlib import Path
     from sts2rl.bridge import weights_loop
-    from sts2rl.weight_delta import unpack_weights
+    from sts2rl.weight_delta import unpack_weights, zstd_module
+
+    if codec == "zstd" and zstd_module() is None:
+        pytest.skip("optional zstd support")
 
     script = Path(__file__).resolve().parents[2] / "tools/remote/collector_relay.py"
     spec = importlib.util.spec_from_file_location("collector_relay", script)
@@ -552,7 +1052,7 @@ def test_relay_weight_delta_and_full_recovery(tmp_path):
         async with await asyncio.start_server(relay.serve, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
             client = threading.Thread(target=weights_loop, args=("127.0.0.1", port, token, path, stop, status, True),
-                                      daemon=True)
+                                      kwargs={"codec": codec}, daemon=True)
             client.start()
             try:
                 for version in range(4):
@@ -571,6 +1071,7 @@ def test_relay_weight_delta_and_full_recovery(tmp_path):
                     while status.get("version") != version:
                         await asyncio.sleep(.01)
                     assert path.read_bytes() == raw
+                    assert status["weight_codec"] == codec
                     assert status["weight_delta"] == (version == 1)
                     if version == 1:
                         assert status["weight_wire_bytes"] < len(raw) // 10
@@ -587,3 +1088,170 @@ def test_relay_weight_delta_and_full_recovery(tmp_path):
                 await asyncio.to_thread(client.join, 5)
 
     asyncio.run(asyncio.wait_for(check(), 18))
+
+
+def test_interrupted_shuffled_weights_leave_the_acknowledged_file(tmp_path):
+    import hashlib
+    import io
+    from sts2rl.bridge import _install_zstd_weights
+    from sts2rl.weight_delta import SHUFFLE_BLOCK, pack_weights, zstd_module
+    if zstd_module() is None:
+        pytest.skip("optional zstd support")
+
+    old = np.random.default_rng(795).bytes(SHUFFLE_BLOCK + 7)
+    new = old[:10] + bytes(4000) + old[4010:]
+    digest = hashlib.sha256(new).digest()
+    delta, wire = pack_weights(new, old, codec="zstd")
+    assert delta
+
+    class Socket:
+        def __init__(self, data):
+            self.stream = io.BytesIO(data)
+
+        def recv_into(self, view, size):
+            return self.stream.readinto(view[:size])
+
+    path = tmp_path / "weights.pt"
+    path.write_bytes(old)
+    for payload, checksum, error in ((wire[:len(wire)//2], digest, ConnectionError), (wire, bytes(32), ValueError)):
+        with pytest.raises(error):
+            _install_zstd_weights(Socket(payload), path, len(new), len(wire), checksum, True)
+        assert list(tmp_path.iterdir()) == [path] and path.read_bytes() == old
+    _install_zstd_weights(Socket(wire), path, len(new), len(wire), digest, True)
+    assert path.read_bytes() == new
+
+
+@pytest.mark.parametrize("mirror_publishes", [True, False])
+def test_weight_only_route_falls_back_and_recovers(tmp_path, monkeypatch, mirror_publishes):
+    import asyncio
+    import struct
+    from sts2rl import bridge
+    monkeypatch.setattr(bridge, "WEIGHT_ROUTE_RETRY_S", .5)
+
+    async def exercise():
+        token = bytes(range(32))
+        stop, status = threading.Event(), {}
+        path = tmp_path / "actor.pt"
+        close_first = asyncio.Event()
+        calls = []
+        async def direct(reader, writer):
+            try:
+                assert await reader.readexactly(33) == token + b"W"
+                have, = struct.unpack("<q", await reader.readexactly(8))
+                calls.append(have)
+                version = 1 if len(calls) == 1 else 4
+                writer.write(struct.pack("<qQ", version, 1) + bytes([version]))
+                await writer.drain()
+                if version == 1:
+                    await close_first.wait()
+                else:
+                    while not stop.is_set():
+                        await asyncio.sleep(.01)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        mirror = bridge.BridgeServer("127.0.0.1", 0, token, lambda _: None, tmp_path/"unused")
+        mirror.set_version(2, b"\x02")
+        async def seen(version, route):
+            while status.get("version") != version:
+                await asyncio.sleep(.01)
+            assert status["weight_route"] == route and path.read_bytes() == bytes([version])
+
+        async with await asyncio.start_server(direct, "127.0.0.1", 0) as server:
+            client = threading.Thread(target=bridge.weights_loop,
+                                      args=("127.0.0.1", mirror.sock.getsockname()[1], token, path, stop, status),
+                                      kwargs={"direct_port": server.sockets[0].getsockname()[1]}, daemon=True)
+            client.start()
+            try:
+                await seen(1, "direct")
+                close_first.set()
+                await seen(2, "relay")
+                if mirror_publishes:
+                    mirror.set_version(3, b"\x03")
+                    await seen(3, "relay")
+                await seen(4, "direct")
+                assert calls == [-1, 3 if mirror_publishes else 2]
+            finally:
+                stop.set()
+                close_first.set()
+                mirror.set_version(5, b"\x05")
+                await asyncio.to_thread(client.join, 3)
+                mirror.sock.close()
+    asyncio.run(asyncio.wait_for(exercise(), 10))
+
+
+def test_slow_disk_relay_client_keeps_its_verified_delta_base(tmp_path):
+    import asyncio
+    import hashlib
+    import importlib.util
+    from sts2rl.weight_delta import REQUEST, RESPONSE, unpack_weights
+
+    script = Path(__file__).resolve().parents[2] / "tools/remote/collector_relay.py"
+    spec = importlib.util.spec_from_file_location("disk_weight_relay", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    token = bytes(range(32))
+    relay = module.CollectorRelay(0, token, cache_dir=tmp_path, max_weight_transfers=1)
+
+    async def publish(version):
+        raw = bytes(range(256)) * 300 + bytes([version])
+        file = module.WeightFile(tmp_path)
+        file.write(raw)
+        file.file.flush()
+        async with relay.updated:
+            relay.latest = version, file
+            relay.recent[version] = hashlib.sha256(raw).digest(), file
+            while len(relay.recent) > 6:
+                relay.recent.popitem(last=False)
+            relay.packed.clear()
+            relay.updated.notify_all()
+        return raw
+
+    async def check():
+        async with await asyncio.start_server(relay.serve, "127.0.0.1", 0) as server:
+            reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+            writer.write(token + b"D")
+
+            async def request(have, checksum, base, expect_delta):
+                writer.write(REQUEST.pack(have, checksum))
+                await writer.drain()
+                header = await reader.readexactly(RESPONSE.size)
+                version, delta, size, length, digest = RESPONSE.unpack(header)
+                assert bool(delta) == expect_delta
+                data = unpack_weights(await reader.readexactly(length), size, digest, delta, base)
+                return version, data
+
+            try:
+                first = await publish(1)
+                assert await request(-1, bytes(32), None, False) == (1, first)
+                for version in range(2, 11):
+                    latest = await publish(version)
+                assert 1 not in relay.recent
+                assert await request(1, hashlib.sha256(first).digest(), first, True) == (10, latest)
+                assert await request(10, bytes(32), None, False) == (10, latest)
+                # Hold the real transfer permit until the requester is queued. A newer
+                # publication during the wait must be selected with the client's old base.
+                queued = asyncio.Event()
+                slots = relay.weight_slots
+
+                class ObserveWait:
+                    async def __aenter__(self):
+                        queued.set()
+                        return await slots.__aenter__()
+
+                    async def __aexit__(self, *args):
+                        return await slots.__aexit__(*args)
+
+                async with slots:
+                    relay.weight_slots = ObserveWait()
+                    await publish(11)
+                    waiting = asyncio.create_task(request(10, hashlib.sha256(latest).digest(), latest, True))
+                    await queued.wait()
+                    newest = await publish(12)
+                assert await waiting == (12, newest)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    asyncio.run(asyncio.wait_for(check(), 10))

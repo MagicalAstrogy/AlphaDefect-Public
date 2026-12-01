@@ -1,6 +1,10 @@
+using System.Buffers;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using HarmonyLib;
+using MinionLib.Component;
+using MinionLib.Component.Interfaces;
 
 namespace Sts2Headless;
 
@@ -85,6 +89,31 @@ public static class ClonePolicy
         || f.IsDefined(typeof(ThreadStaticAttribute)) || f.DeclaringType!.Name.StartsWith("<PrivateImplementationDetails>");
 }
 
+// A card hook can suspend with a rented buffer while the player chooses a mode.
+// Restoring the hook also needs to undo any return of that buffer on the abandoned branch.
+// A private ArrayPool has instance buckets that the ordinary heap snapshot captures.
+static class ComponentHookBuffers
+{
+    static ArrayPool<ICardComponent> Pool { get; } = ArrayPool<ICardComponent>.Create();
+    static readonly MethodInfo SharedGetter = typeof(ArrayPool<ICardComponent>).GetProperty(nameof(ArrayPool<ICardComponent>.Shared))!.GetMethod!;
+
+    public static void Install()
+    {
+        var harmony = new Harmony("sts2headless.clone.component-buffers");
+        var patch = new HarmonyMethod(typeof(ComponentHookBuffers), nameof(UsePool));
+        foreach (var type in typeof(ComponentsCardModel).GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+        {
+            if (!typeof(IAsyncStateMachine).IsAssignableFrom(type)) continue;
+            var move = type.GetInterfaceMap(typeof(IAsyncStateMachine)).TargetMethods.First(m => m.Name.EndsWith(nameof(IAsyncStateMachine.MoveNext)));
+            if (move.GetMethodBody()?.GetILAsByteArray() is { } il && IlScan.Callees(il, move.Module, move).Contains(SharedGetter))
+                harmony.Patch(move, transpiler: patch);
+        }
+    }
+
+    static IEnumerable<CodeInstruction> UsePool(IEnumerable<CodeInstruction> instructions) =>
+        Transpilers.MethodReplacer(instructions, SharedGetter, AccessTools.PropertyGetter(typeof(ComponentHookBuffers), nameof(Pool)));
+}
+
 /// <summary>静态根：游戏与引擎程序集里全部类型的静态字段（第一次拍快照时找一遍，并把这些类型的静态初始化都跑完）。</summary>
 public static class CloneRoots
 {
@@ -123,6 +152,7 @@ public static class CloneRoots
         if (_writable != null) { RefreshLate(); return; }
         var sw = System.Diagnostics.Stopwatch.StartNew();
         TypeInit.Validate();
+        ComponentHookBuffers.Install();
         // 引擎自己的类型先全部初始化（同 selfcheck 的第一步，安全）：不然像 Observation.DrawTop（已知牌堆顶的弱引用表）这样
         // 到第一场战斗才初始化的，在战斗前拍的快照里就没有它的静态字段（2026-11-16 整局模式的复制保真里列出）。游戏的类型仍不去碰
         foreach (var t in typeof(ClonePolicy).Assembly.GetTypes())

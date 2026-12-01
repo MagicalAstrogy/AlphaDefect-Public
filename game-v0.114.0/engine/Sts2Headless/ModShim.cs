@@ -1,7 +1,15 @@
 using System.Reflection;
+using MegaCrit.Sts2.Core.Multiplayer.Serialization;
+using MegaCrit.Sts2.Core.Timeline;
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Modding;
+using MegaCrit.Sts2.Core.Nodes.Combat;
+using MegaCrit.Sts2.Core.Nodes.Rooms;
+using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2Headless;
 
@@ -83,11 +91,23 @@ public static class ModShim
 
     public static void InstallAfterMods()
     {
+        AlbertaCalamityAction.Install();
         // The game fires DeferredInitializationCompletedEvent from its UI startup.
         // A headless run skips that event; install the same card-limit rewrites before play.
-        var installer = typeof(STS2RitsuLib.Combat.HandSize.MaxHandSizeCalculator).Assembly.GetType(
-            "STS2RitsuLib.Combat.HandSize.MaxHandSizePatchInstaller", throwOnError: true)!;
+        var ritsu = typeof(STS2RitsuLib.Combat.HandSize.MaxHandSizeCalculator).Assembly;
+        InstallSavedPropertyFinalization(ritsu);
+        var installer = ritsu.GetType("STS2RitsuLib.Combat.HandSize.MaxHandSizePatchInstaller", throwOnError: true)!;
         AccessTools.Method(installer, "EnsurePatched").Invoke(null, null);
+        // v0.114 的建局方法多了 isCustom 参数。RitsuLib 0.6.16.1 会跳过旧签名，
+        // 导致身份表一直持有往局的模型。在实际建局入口补装库自身的清理前缀。
+        var identityPatch = ritsu.GetType("STS2RitsuLib.Models.Identity.Patches.ModModelIdentityRunStateCreatePatch");
+        if (identityPatch?.GetMethod("Prefix") is { } resetIdentities)
+            foreach (var name in new[] { nameof(RunState.CreateForNewRun), nameof(RunState.CreateForTest) })
+            {
+                var create = AccessTools.DeclaredMethod(typeof(RunState), name);
+                if (Harmony.GetPatchInfo(create)?.Prefixes.Any(p => p.PatchMethod == resetIdentities) != true)
+                    H.Patch(create, prefix: new HarmonyMethod(resetIdentities));
+            }
         foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
         {
             string? name = asm.GetName().Name;
@@ -108,9 +128,109 @@ public static class ModShim
                 AccessTools.Field(rs, "<LeaderEvolutionPresentationEnabled>k__BackingField")?.SetValue(null, false);
                 if (asm.GetType("shadowversebydmod.Scripts.UI.ModVfxMode") is { } vmType)
                     AccessTools.Field(rs, "<VfxMode>k__BackingField")?.SetValue(null, Enum.Parse(vmType, "Disabled"));
+                if (asm.GetType("shadowversebydmod.Scripts.Utils.DistributedDamageCmd") is { } damage
+                    && AccessTools.DeclaredMethod(damage, "InCombatOrder", [typeof(ICombatState)]) is { } order)
+                    H.Patch(order, prefix: new HarmonyMethod(typeof(ModShim), nameof(EmptyFinishedDamageTargets)));
+                if (asm.GetType("shadowversebydmod.Scripts.Cards.CardCraft.Elfin.EradicatingArrow") is { } arrow
+                    && AccessTools.DeclaredMethod(arrow, "OnPlay") is { } play && AccessTools.AsyncMoveNext(play) is { } move)
+                    H.Patch(move, transpiler: new HarmonyMethod(typeof(ModShim), nameof(ArrowTargetCalls)));
                 ReplaceAsyncStructDamagePatches(asm);
+                PatchPuppetVisuals(asm);
             }
         }
+    }
+
+    // RitsuLib normally appends synthetic names on the last gameplay type. If that
+    // callback was missed, finish with the same live hasher before the game hashes epochs.
+    static FieldInfo? _savedPropertyTypesLeft;
+    static FieldInfo? _savedPropertiesComplete;
+    static MethodInfo? _finishSavedProperties;
+
+    static void InstallSavedPropertyFinalization(Assembly ritsu)
+    {
+        var patch = ritsu.GetType("STS2RitsuLib.Interop.Patches.SavedPropertiesTypeCacheInjectionPatch");
+        if (patch == null) return;
+        _savedPropertyTypesLeft = AccessTools.DeclaredField(patch, "_remainingGameplayTypes");
+        _savedPropertiesComplete = AccessTools.DeclaredField(patch, "_completed");
+        _finishSavedProperties = AccessTools.DeclaredMethod(patch, "Postfix");
+        if (_savedPropertyTypesLeft == null || _savedPropertiesComplete == null || _finishSavedProperties == null) return;
+        var parameters = _finishSavedProperties.GetParameters();
+        if (parameters.Length is not (1 or 2) || parameters[0].ParameterType.FullName != "System.IO.Hashing.XxHash32"
+            || parameters.Length == 2 && parameters[1].ParameterType != typeof(byte[])) return;
+        H.Patch(AccessTools.DeclaredMethod(typeof(ModelIdSerializationCache), nameof(ModelIdSerializationCache.Init)),
+            transpiler: new HarmonyMethod(typeof(ModShim), nameof(FinalizeBeforeEpochIds)));
+    }
+
+    static IEnumerable<CodeInstruction> FinalizeBeforeEpochIds(IEnumerable<CodeInstruction> instructions, MethodBase original)
+    {
+        var locals = original.GetMethodBody()!.LocalVariables;
+        int hash = locals.Single(l => l.LocalType.FullName == "System.IO.Hashing.XxHash32").LocalIndex;
+        int buffer = locals.Single(l => l.LocalType == typeof(byte[])).LocalIndex;
+        var epochs = AccessTools.PropertyGetter(typeof(EpochModel), nameof(EpochModel.AllEpochs));
+        bool inserted = false;
+        foreach (var instruction in instructions)
+        {
+            if (instruction.Calls(epochs))
+            {
+                yield return CodeInstruction.LoadLocal(hash).MoveLabelsFrom(instruction).MoveBlocksFrom(instruction);
+                yield return CodeInstruction.LoadLocal(buffer);
+                yield return CodeInstruction.Call(typeof(ModShim), nameof(FinishPendingSavedProperties));
+                inserted = true;
+            }
+            yield return instruction;
+        }
+        if (!inserted) throw new InvalidOperationException("Cannot locate the end of the saved-property type loop.");
+    }
+
+    static void FinishPendingSavedProperties(object hash, byte[] buffer)
+    {
+        if ((bool)_savedPropertiesComplete!.GetValue(null)!) return;
+        _savedPropertyTypesLeft!.SetValue(null, 1);
+        var finish = _finishSavedProperties!;
+        finish.Invoke(null, finish.GetParameters().Length == 1 ? [hash] : [hash, buffer]);
+    }
+
+    // These hooks fade a puppet's scene node after death or revival. The headless room has no node.
+    // The same hooks also restore the pet, its HP and its powers, so keep the native continuations.
+    static void PatchPuppetVisuals(Assembly asm)
+    {
+        var patch = new HarmonyMethod(typeof(ModShim), nameof(OptionalPuppetNodeCalls));
+        foreach (var (type, method) in new[]
+        {
+            ("shadowversebydmod.Scripts.Monsters.VictoriaMinion", "AfterDeath"),
+            ("shadowversebydmod.Scripts.Cards.CardCraft.Portalcraft.SynchronousHearts", "OnPlay"),
+            ("shadowversebydmod.Scripts.Cards.CardCraft.Portalcraft.ZweiSymphonicHeart", "OnPlay"),
+        })
+        {
+            if (asm.GetType(type) is { } model && AccessTools.DeclaredMethod(model, method) is { } hook
+                && AccessTools.AsyncMoveNext(hook) is { } move)
+                H.Patch(move, transpiler: patch);
+        }
+    }
+
+    static IEnumerable<CodeInstruction> OptionalPuppetNodeCalls(IEnumerable<CodeInstruction> instructions) =>
+        Transpilers.MethodReplacer(instructions, AccessTools.Method(typeof(NCombatRoom), nameof(NCombatRoom.GetCreatureNode), [typeof(Creature)]),
+            AccessTools.Method(typeof(ModShim), nameof(OptionalPuppetNode)));
+
+    static NCreature? OptionalPuppetNode(NCombatRoom? room, Creature creature) => room?.GetCreatureNode(creature);
+
+    // An Unkilling trigger can finish the fight between two iterations of the arrow's native combo loop.
+    static IEnumerable<CodeInstruction> ArrowTargetCalls(IEnumerable<CodeInstruction> instructions) =>
+        Transpilers.MethodReplacer(instructions, AccessTools.PropertyGetter(typeof(ICombatState), nameof(ICombatState.HittableEnemies)),
+            AccessTools.Method(typeof(ModShim), nameof(ArrowTargets)));
+
+    static IReadOnlyList<Creature> ArrowTargets(ICombatState? combat) =>
+        combat == null && RoomCombatFinished() ? Array.Empty<Creature>() : combat!.HittableEnemies;
+
+    static bool RoomCombatFinished() => !CombatManager.Instance.IsInProgress && !CombatManager.Instance.IsStarting
+        && RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is CombatRoom { IsPreFinished: true };
+
+    // After the winning hit, a queued card can resume with no combat and therefore no remaining damage targets.
+    static bool EmptyFinishedDamageTargets(ICombatState? __0, ref IReadOnlyList<Creature> __result)
+    {
+        if (__0 != null || !RoomCombatFinished()) return true;
+        __result = Array.Empty<Creature>();
+        return false;
     }
 
     static void OnAssemblyLoad(object? sender, AssemblyLoadEventArgs args) => TryPatchLoadedMod(args.LoadedAssembly);

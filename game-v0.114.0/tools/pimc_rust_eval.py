@@ -37,7 +37,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from sts2env.env import EngineError, Sts2Env  # noqa: E402
-from sts2env.protocol import TokenKind, parse  # noqa: E402
+from sts2env.protocol import TokenKind, enemy_hp, parse  # noqa: E402
 from sts2rl.actor import MODE_COMBAT  # noqa: E402
 from sts2rl.features import Ragged, collate_ragged  # noqa: E402
 from sts2rl.model import ModelConfig, PolicyValueNet, load_state  # noqa: E402
@@ -59,8 +59,7 @@ def terminal(r: dict) -> float:
 
 def enemy_left(o) -> float:
     """当前这场敌人剩余生命的比例（战斗结束那一帧没有敌人记录，所以推演时每步记下）。"""
-    k = np.flatnonzero((o.tok_ints[:, 0] == TokenKind.CREATURE) & (o.tok_feats[:, 5] == 0) & (o.tok_feats[:, 3] > 0))
-    hp, mx = float(o.tok_feats[k, 0].sum()), float(o.tok_feats[k, 1].sum())
+    hp, mx = enemy_hp(o)
     return hp / mx if mx > 0 else 0.0
 
 

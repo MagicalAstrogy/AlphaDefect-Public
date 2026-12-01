@@ -38,11 +38,14 @@ import torch
 from sts2env import EngineError, VecEnv
 from sts2env.protocol import ActionKind, DecisionKind, TokenKind
 
-from .archetypes import PHASE_ALL_UNLOCKED, _atomic_write_json, evaluation_seeds, load_archetype_state, maybe_rotate_archetypes, sample_eval_archetypes
+from .archetypes import MIXED_PHASES, PHASE_SHADOWVERSE_BOSSES, _atomic_write_json, evaluation_seeds, load_archetype_state, maybe_rotate_archetypes, sample_eval_archetypes
 from .greedy import merged_argmax
 from .actor import DECK_BINS, MODE_COMBAT, MODE_RUN, ancient_offer, cand_name, card_offer, choice_key, deck_bin, explore_choice, is_macro, load_weights, relic_offer, relic_skip_detail, skipped_free
 from .catalog import Catalog
 from .curriculum import CombatCurriculum, CurriculumConfig
+from .downfall import (FOCUS_KIND, RUN_KIND, RUN_EXAM_ROUNDS, RUN_EXAM_SIZE, RUN_EXAM_WINS,
+                       assessment_cases, committed_assessment, data_path, native_boss_matches, native_run_result,
+                       native_run_route, run_assessment_cases, run_boss_counts, whole_run_request)
 from .replay import describe
 from .features import Ragged, collate_ragged
 from .model import PolicyValueNet
@@ -152,7 +155,10 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
     torch.set_num_threads(1)
     alive = _Alive(stop_event, os.getppid())
     net = PolicyValueNet(cfg.model).eval()
-    snapshot = str(run_dir / ".eval_snapshot.pt") if cfg.rolling_archetypes else str((Path("/dev/shm") if Path("/dev/shm").exists() else run_dir) / f"sts2rl_eval_{os.getpid()}.pt")
+    scope = "downfall_run" if cfg.downfall_full_run else "downfall" if cfg.downfall_combat_bank else ""
+    snapshot = (str(run_dir / f".{scope}_eval_snapshot.pt") if scope else
+                str(run_dir / ".eval_snapshot.pt") if cfg.rolling_archetypes else
+                str((Path("/dev/shm") if Path("/dev/shm").exists() else run_dir) / f"sts2rl_eval_{os.getpid()}.pt"))
     ctx = mp.get_context("spawn")
     tasks = ctx.Queue()
     counters = {"run": ctx.Value("i", 0), "combat": ctx.Value("i", 0), "exam": ctx.Value("i", 0)}
@@ -163,11 +169,13 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
                                initargs=(cfg.model, tasks, counters, stop_event, caps, str(run_dir / "eval_loops.txt"), cfg.eval_device,
                                          str(run_dir / "eval_replays") if cfg.eval_replay_all else None, cfg.eval_merge_equiv))
     try:
-        _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters)
+        loop = _downfall_eval_loop if scope else _eval_loop
+        loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
         try:
-            if not (run_dir / ".eval_pending.json").exists():
+            journal = f".{scope}_eval_pending.json" if scope else ".eval_pending.json"
+            if not (run_dir / journal).exists():
                 os.unlink(snapshot)
         except OSError:
             pass
@@ -192,18 +200,177 @@ def _weight_hash(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def _downfall_round(specs, games):
+    by_tag = {r["tag"]: r for r in games}
+    if len(by_tag) != len(games) or not by_tag.keys() <= set(range(len(specs))):
+        raise ValueError("Downfall evaluation returned duplicate or unassigned cases")
+    rows, singles, chains = [], {}, {}
+    for i, s in enumerate(specs):
+        game = by_tag.get(i, {})
+        next_boss = s.get("next_encounter")
+        complete = bool(game.get("finished")) and bool(game.get("downfall_native"))
+        win = complete and bool(game.get("win")) and (not next_boss or game.get("stage2"))
+        row = {"seed": s["seed"], "act": s["act"], "encounter": s["encounter"], "next_encounter": next_boss,
+               "win": bool(win), "complete": complete, "stuck": bool(game.get("stuck")),
+               "stage2": bool(game.get("stage2")), "hp_delta": game.get("hp_delta")}
+        rows.append(row)
+        counts = (chains if next_boss else singles).setdefault(s["encounter"], [0, 0, 0])
+        counts[0] += int(win); counts[1] += 1; counts[2] += int(complete)
+    wins, n, complete = (sum(row[i] for row in singles.values()) for i in range(3))
+    return {"wins": wins, "n": n, "complete": complete, "eligible": n == complete == 200 and wins >= 140,
+            "singles": singles, "chains": chains, "games": rows}
+
+
+def _downfall_run_round(seeds, games):
+    by_tag = {r["tag"]: r for r in games}
+    if len(by_tag) != len(games) or not by_tag.keys() <= set(range(len(seeds))):
+        raise ValueError("Downfall evaluation returned duplicate or unassigned runs")
+    rows = []
+    for i, seed in enumerate(seeds):
+        game = by_tag.get(i, {})
+        route = game.get("shadowverse_boss_route")
+        combats = [c for c in game.get("combats", []) if c.get("scheduled_boss")]
+        fought = [c["encounter"] for c in combats]
+        outcomes = [c.get("won") for c in combats]
+        engine_win = bool(game.get("win"))
+        terminal = bool(game.get("finished"))
+        native = bool(game.get("downfall_native")) and game.get("seed") == seed and native_run_result(route, fought, engine_win)
+        if engine_win and not all(won is True for won in outcomes):
+            native = False
+        rows.append(dict(seed=seed, observed=bool(game), native=native, complete=terminal and native,
+                         win=terminal and native and engine_win, engine_win=engine_win, terminal=terminal,
+                         stuck=bool(game.get("stuck")), act=game.get("act"), floor=game.get("floor"),
+                         shadowverse_boss_route=route, fought_bosses=fought, fought_boss_results=outcomes))
+    wins, complete, native = (sum(row[k] for row in rows) for k in ("win", "complete", "native"))
+    accounted = all(row["complete"] or row["stuck"] for row in rows)
+    return dict(wins=wins, n=len(seeds), complete=complete, native=native,
+                eligible=accounted and len(seeds) == native == RUN_EXAM_SIZE and wins >= RUN_EXAM_WINS,
+                bosses=run_boss_counts(rows), games=rows)
+
+
+def _downfall_eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters):
+    whole_run = cfg.downfall_full_run
+    bank_name = cfg.downfall_run_assessment_bank if whole_run else cfg.downfall_assessment_bank
+    if not bank_name:
+        return
+    bank = data_path(bank_name)
+    while not bank.is_file() and not alive.is_set():
+        time.sleep(2)
+    if alive.is_set():
+        return
+    rounds = run_assessment_cases(bank) if whole_run else assessment_cases(bank, data_path(cfg.downfall_combat_bank))
+    bank_sha = _weight_hash(bank)
+    prefix = RUN_KIND if whole_run else "downfall"
+    stage_kind = RUN_KIND if whole_run else FOCUS_KIND
+    task_kind, task_mode = ("run", MODE_RUN) if whole_run else ("combat", MODE_COMBAT)
+    results = run_dir / f"{prefix}_assessment"
+    results.mkdir(exist_ok=True)
+    pending_path = run_dir / f".{prefix}_eval_pending.json"
+    mastered = run_dir / f"{prefix}_mastered.json"
+    version, last = -1, 0.0
+    policy_stage = {}
+    while not alive.is_set() and not mastered.is_file():
+        scored = None
+        if pending_path.is_file():
+            rec = json.loads(pending_path.read_text())
+            version = rec["version"]
+            if rec["bank_sha256"] != bank_sha or _weight_hash(snapshot) != rec["snapshot_sha256"]:
+                raise ValueError("The pending Downfall assessment inputs changed")
+            result_path = results / f"v{version}.json"
+            if result_path.is_file():
+                scored = committed_assessment(rec, json.loads(result_path.read_text()))
+        else:
+            if time.time() - last < cfg.eval_every_s or (run_dir / "PAUSE").exists():
+                time.sleep(2)
+                continue
+            v, _, _ = load_weights(net, weights_path, version, use_ema=cfg.eval_use_ema, policy_stage=policy_stage)
+            if v < 0 or v == version or policy_stage.get("kind") != stage_kind:
+                time.sleep(2)
+                continue
+            if whole_run and policy_stage.get("assessment_sha256") != bank_sha:
+                raise ValueError("The whole-run assessment bank differs from the sealed learner bank")
+            version = v
+            result_path = results / f"v{version}.json"
+            if result_path.is_file():
+                continue
+            torch.save(net.state_dict(), snapshot + ".tmp")
+            os.replace(snapshot + ".tmp", snapshot)
+            rec = {"version": v, "bank_sha256": bank_sha, "snapshot_sha256": _weight_hash(snapshot),
+                   "ema": cfg.eval_use_ema, "rounds": []}
+            if whole_run:
+                rec.update(kind=RUN_KIND, source_checkpoint_sha256=policy_stage["sha256"])
+            _atomic_write_json(pending_path, rec)
+        last = time.time()
+        next_round = len(rounds) if scored is not None else len(rec["rounds"])
+        for k in range(next_round, len(rounds)):
+            if rec["rounds"] and not rec["rounds"][-1]["eligible"]:
+                break
+            cases = rounds[k]
+            counter = counters[task_kind]
+            counter.value = 0
+            flags = cfg.cut_flags(evaluating=True)
+            if whole_run:
+                manual_gold = cfg.manual_gold_start is not None and version >= cfg.manual_gold_start + cfg.manual_gold_span
+                flags.update(route_summary=cfg.route_summary)
+                if manual_gold:
+                    flags["auto_gold"] = False
+            for i, case in enumerate(cases):
+                req = (whole_run_request(case) if whole_run else
+                       dict(mode="combat", spec=case, shadowverse_bosses=True, downfall_combat=True))
+                tasks.put((dict(req, tag=i, **flags), task_mode, task_kind))
+            prog = Progress(run_dir / f"{prefix}_eval_progress.json",
+                            {"version": version, "round": k + 1, "start": time.time(),
+                             "runs": len(cases) if whole_run else 0, "combats": 0 if whole_run else len(cases)})
+            futs = [pool.submit(_worker_drain, snapshot, version, cfg.eval_envs) for _ in range(cfg.eval_workers)]
+            while not alive.is_set():
+                _, waiting = wait(futs, timeout=1)
+                done = counter.value
+                prog.update(done if whole_run else 0, 0 if whole_run else done, force=not waiting)
+                if not waiting:
+                    break
+            if alive.is_set():
+                return
+            games = [game for f in futs for game in f.result()]
+            rec["rounds"].append(_downfall_run_round(cases, games) if whole_run else _downfall_round(cases, games))
+            _atomic_write_json(pending_path, rec)
+        if scored is None:
+            rec["qualified"] = len(rec["rounds"]) == RUN_EXAM_ROUNDS and all(r["eligible"] for r in rec["rounds"])
+            _atomic_write_json(result_path, rec)
+        else:
+            rec = scored
+        if rec["qualified"]:
+            # Keep the actual frozen policy file. On interruption the journal still binds its exact bytes.
+            copy_to = run_dir / f".{prefix}_mastered.pt.tmp"
+            shutil.copyfile(snapshot, copy_to)
+            if _weight_hash(copy_to) != rec["snapshot_sha256"]:
+                raise ValueError("The saved Downfall mastery policy differs from the assessment snapshot")
+            os.replace(copy_to, run_dir / f"{prefix}_mastered.pt")
+            _atomic_write_json(mastered, {k: v for k, v in rec.items() if k != "rounds"} |
+                               {"round_wins": [r["wins"] for r in rec["rounds"]]})
+        pending_path.unlink()
+
+
 def _finish_round(cfg, run_dir, rec, snapshot, logged, stop_event):
     event = maybe_rotate_archetypes(run_dir, cfg, rec)
-    mastered = event and event["event"] == "all_unlocked_mastered"
-    if mastered:
-        dest = run_dir / "mastered.pt"
+    name = event["event"] if event else None
+    mastered = name in ("all_unlocked_mastered", "shadowverse_bosses_mastered")
+    if mastered or name == "standard_mastered":
+        dest = run_dir / ("mastered.pt" if mastered else "standard_mastered.pt")
         digest = rec["snapshot_sha256"]
         if not dest.exists() or _weight_hash(dest) != digest:
-            if _weight_hash(snapshot) != digest:
+            source = Path(snapshot)
+            legacy = run_dir / "mastered.pt"
+            if name == "standard_mastered" and legacy.is_file() and _weight_hash(legacy) == digest:
+                source = legacy
+            if _weight_hash(source) != digest:
                 raise ValueError("Evaluated weights do not match the mastery record")
             tmp = dest.with_suffix(".pt.tmp")
-            shutil.copyfile(snapshot, tmp)
+            shutil.copyfile(source, tmp)
             os.replace(tmp, dest)
+        if name == "standard_mastered" and event.get("legacy_mastery_file") and not load_archetype_state(run_dir)[0]["mastered"]:
+            legacy = run_dir / "mastered.pt"
+            if legacy.is_file() and _weight_hash(legacy) == digest:
+                legacy.unlink()
     if rec["version"] not in logged:
         with (run_dir / "eval.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -216,6 +383,7 @@ def _finish_round(cfg, run_dir, rec, snapshot, logged, stop_event):
 
 def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters) -> None:
     version = -1
+    policy_stage = {}
     last = 0.0
     cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character(cfg.character), seed=4242)        # 只建一次：每次新建会让 128 场都是同一场
     logged, tail = _eval_journal(run_dir / "eval.jsonl")
@@ -247,13 +415,16 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
         if (run_dir / "PAUSE").exists():
             time.sleep(5)
             continue
-        v, _, _ = load_weights(net, weights_path, version, use_ema=cfg.eval_use_ema)
+        v, _, _ = load_weights(net, weights_path, version, use_ema=cfg.eval_use_ema, policy_stage=policy_stage)
         if v < 0 or v in done_versions:     # 还没有权重，或在等新版本
             time.sleep(2)
             continue
         version = v
         done_versions.add(v)
         cur_st, _ = load_archetype_state(run_dir)
+        bosses = (cur_st or {}).get("phase") == PHASE_SHADOWVERSE_BOSSES
+        if bosses and policy_stage.get("sha256") != cur_st["standard_snapshot_sha256"]:
+            continue
         eval_ep = (cur_st or {}).get("epoch")
         eval_seeds = evaluation_seeds(cfg, cur_st)
         if cur_st:
@@ -265,7 +436,7 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
         else:
             eval_focus, per_seed_archs, eval_phase = [], [[] for _ in eval_seeds], "none"
 
-        if eval_phase == PHASE_ALL_UNLOCKED and cfg.eval_combats > 0:
+        if eval_phase in MIXED_PHASES and cfg.eval_combats > 0:
             arch_epoch, arch_phase = eval_ep, eval_phase
             cb_archs, _ = sample_eval_archetypes(cur_st, cfg.eval_combats, v + 100000)
             cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character(cfg.character), seed=4242 + v)
@@ -286,6 +457,8 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
         # 金币由策略自己领（决策记录 160）：过渡期内评测照旧自动领，曲线前后可比；过渡结束（版本 ≥ start + span）后改为由策略领
         manual_gold = cfg.manual_gold_start is not None and v >= cfg.manual_gold_start + cfg.manual_gold_span
         lc = cfg.cut_flags(evaluating=True)     # 局面重复截断、跨回合无进展判输（判输线用 eval_stall_turns）
+        if bosses:
+            lc["shadowverse_bosses"] = True
         for k, seed in enumerate(eval_seeds):
             arch_kw = {"archetypes": per_seed_archs[k]} if per_seed_archs[k] else {}
             tasks.put(({"mode": "run", "character": cfg.character, "ascension": 10, "seed": seed, "snapshots": True, "tag": k,
@@ -356,9 +529,9 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
             "pos": [run_pos(r) for r in runs],
             # 逐种子的输赢（第 k 个字符为种子表里第 k 个种子这一局：1 赢、0 输、- 没打完），不同版本可以按种子配对（决策记录 198）
             "res": "".join(("1" if by_seed[k]["win"] else "0") if k in by_seed else "-" for k in range(len(eval_seeds))) if by_seed else None,
-            "seed_set": _seed_set(cfg, eval_seeds, ("mix10" if eval_phase == PHASE_ALL_UNLOCKED else eval_ep) if cfg.rolling_archetypes and eval_phase != "none" else None),
+            "seed_set": _seed_set(cfg, eval_seeds, ("boss10" if bosses else "mix10" if eval_phase in MIXED_PHASES else eval_ep) if cfg.rolling_archetypes and eval_phase != "none" else None),
             **({"archetype_phase": eval_phase, "archetype_epoch": eval_ep,
-                "archetypes": "random4_of_10" if eval_phase == PHASE_ALL_UNLOCKED else eval_focus} if eval_phase != "none" else {}),
+                "archetypes": "random4_of_10" if eval_phase in MIXED_PHASES else eval_focus} if eval_phase != "none" else {}),
             # 2026-10-29 局数 192 → 384：多出来的 EVAL192–383 以前没测过、更难，前 192 个种子另记一份，与以前的评测前后可比
             **({"first192": {"runs": len(f192), "win_rate": float(np.mean([r["win"] for r in f192])), "floor_mean": float(np.mean([r["floor"] for r in f192])),
                              "reach_act2": float(np.mean([r["act"] >= 1 or r["win"] for r in f192])),
@@ -384,7 +557,12 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
             rec.update(expected_runs=len(eval_seeds), eval_cursor=(cur_st or {}).get("eval_cursor", 0),
                        archetype_results=[{k: r[k] for k in ("tag", "seed", "archetypes", "win", "finished")}
                                           for r in sorted(runs, key=lambda r: r["tag"])])
-            if eval_phase == PHASE_ALL_UNLOCKED:
+            if bosses:
+                rec["boss_source_sha256"] = policy_stage["sha256"]
+                for row, game in zip(rec["archetype_results"], sorted(runs, key=lambda r: r["tag"])):
+                    row["shadowverse_boss_route"] = game.get("shadowverse_boss_route")
+                    row["fought_bosses"] = [c["encounter"] for c in game["combats"] if c.get("scheduled_boss")]
+            if eval_phase in MIXED_PHASES:
                 rec["snapshot_sha256"] = _weight_hash(snapshot)
             _atomic_write_json(journal_path, rec)
         _finish_round(cfg, run_dir, rec, snapshot, logged, alive.stop_event)
@@ -617,6 +795,8 @@ def save_replay(rec_dir: str, version, seed, result: dict, steps: list[str]) -> 
         os.makedirs(rec_dir, exist_ok=True)
         head = {"version": version, "seed": seed, "time": time.time(), "win": result["win"], "floor": result["floor"], "act": result["act"],
                 "combats": result["combats"], "steps": len(steps)}
+        if result.get("shadowverse_boss_route"):
+            head.update(shadowverse_bosses=True, shadowverse_boss_route=result["shadowverse_boss_route"])
         name = f"v{version}_{seed}"
         tmp = os.path.join(rec_dir, f".{name}.tmp")
         with gzip.open(tmp, "wt", encoding="utf-8") as f:
@@ -742,6 +922,9 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
     pol = policy or {}
     rng = np.random.default_rng(pol.get("seed", 0))
     explore = {k: float(v) for k, v in (pol.get("explore") or {}).items() if float(v) > 0}
+    shadowverse_routes = {}
+    downfall_native = set()
+    active_boss: dict[int, dict] = {}
     snap_of: dict[int, str] = {}; boss3: dict[int, dict] = {}
     boss_snaps: dict[int, dict] = {}     # boss_snaps：第一、二幕 Boss 开打前的快照（结果的 boss1、boss2 项）
     stage2: set[int] = set()     # 连打（spec 带 next_encounter）打到了第二场的引擎（头部 23 为本幕已打赢的 Boss 数）
@@ -798,12 +981,15 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
             hp0, mhp = start_hp.pop(i)
             last.pop(i, None)
             out.append({"kind": kind_of[i], "seed": seed_of[i], "archetypes": req_full[i].get("archetypes", []),
+                        **({"shadowverse_boss_route": shadowverse_routes.pop(i, None)} if req_full[i].get("shadowverse_bosses") else {}),
+                        **({"downfall_native": i in downfall_native} if req_full[i].get("downfall_combat") or req_full[i].get(RUN_KIND) else {}),
                         "finished": bool(getattr(o, "done", False)) and not stuck, "win": bool(o.victory) and not stuck, "floor": int(o.floor), "act": int(o.act),
                         "stuck": stuck, "hp_delta": (o.hp - hp0) / mhp, "combats": combats.pop(i, []), "choices": dict(choices.pop(i, {})),
                         "cards": card_counts(offers.pop(i, {})), "ancient": card_counts(ancients.pop(i, {})), "relic": relic_counts(relics.pop(i, {})), "relic_skips": relic_skips.pop(i, []), "route": routes.pop(i).result() if i in routes else [],
                         "tag": tag_of.pop(i, None), **({"boss3": boss3.pop(i)} if i in boss3 else {}), **boss_snaps.pop(i, {}),
                         **({"stage2": i in stage2 or int(getattr(o, "header", [0] * 24)[23]) >= 1} if mode_of.get(i) == MODE_COMBAT else {})})
-            snap_of.pop(i, None); stage2.discard(i)
+            snap_of.pop(i, None); stage2.discard(i); downfall_native.discard(i)
+            active_boss.pop(i, None)
             steps_rec = tape.pop(i, None)
             if steps_rec and rec_dir and (out[-1]["win"] or replay_all):
                 save_replay(rec_dir, version, seed_of.get(i), out[-1], steps_rec)
@@ -825,9 +1011,20 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
             last[i] = o
             if mode_of.get(i) == MODE_COMBAT and len(o.header) > 23 and int(o.header[23]) >= 1:
                 stage2.add(i)
-            if o.extra and "combat" in o.extra:
-                combats[i].append(o.extra["combat"])
-                c = o.extra["combat"]
+            if o.extra and "shadowverse_boss_route" in o.extra:
+                shadowverse_routes[i] = o.extra["shadowverse_boss_route"]
+            c = (o.extra or {}).get("combat")
+            if i in active_boss and (c is not None or not o.in_combat or o.done):
+                prior = active_boss.pop(i)
+                if not o.stuck:
+                    prior["won"] = not o.done or bool(o.victory) or c is not None
+            if c is not None:
+                combats[i].append(c)
+                if req_full[i].get(RUN_KIND) and c.get("scheduled_boss"):
+                    if o.done and not o.stuck:
+                        c["won"] = bool(o.victory)
+                    else:
+                        active_boss[i] = c
                 # 第三幕第一个 Boss：本幕还没打过 Boss（第二个 Boss 开打时这一局已经记过了）；头部 17 为紧接着的第二个 Boss（观测格式 15）
                 if pol.get("boss3_snap") and c.get("room") == "Boss" and c.get("act") == 2 and i not in boss3 and snap_of.get(i) and 0 < int(o.header[17]) < len(vocab):
                     boss3[i] = {"encounter": c["encounter"], "next_encounter": vocab[int(o.header[17])], "hp": c.get("hp"), "max_hp": c.get("max_hp"),
@@ -843,8 +1040,22 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
                 snap_of[i] = o.extra["snapshot"]
             if i not in start_hp:
                 start_hp[i] = (o.hp, max(1, o.max_hp))
-            if o.done or o.stuck or o.num_actions == 0:
+                if req_full[i].get(RUN_KIND):
+                    if o.act != 0 or not native_run_route(shadowverse_routes.get(i)):
+                        finish(i, o, True, "Native Downfall whole run did not start with the A10 boss route")
+                        return
+                    downfall_native.add(i)
+                if req_full[i].get("downfall_combat"):
+                    if not native_boss_matches(o, req_full[i]["spec"], vocab):
+                        finish(i, o, True, "Native Downfall boss did not match the assigned encounter")
+                        return
+                    downfall_native.add(i)
+            if o.done or o.stuck:
                 finish(i, o, bool(o.stuck))
+                return
+            if o.num_actions == 0:
+                whole_downfall = bool(req_full[i].get(RUN_KIND))
+                finish(i, o, whole_downfall, "Native Downfall run has no legal action" if whole_downfall else "")
                 return
             steps[i] += 1
             recent[i].append(f"{o.decision.name}:{o.num_actions}")

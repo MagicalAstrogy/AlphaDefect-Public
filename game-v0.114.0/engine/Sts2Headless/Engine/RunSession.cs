@@ -521,18 +521,50 @@ public sealed class RunSession : IDisposable
         foreach (var (t, label) in _inflight)
             if (t.IsFaulted) return $"执行“{label}”出错：{t.Exception!.GetBaseException().Message}";
         if (GodotShim.ErrorTotal == _errorBase) return null;
-        // An amulet's countdown can win the fight before its source card returns to a
-        // combat pile. The game has already opened this room's rewards at that point.
-        if (!CombatOnly && !CombatManager.Instance.IsInProgress
-            && !CombatManager.Instance.IsStarting && _uiFlows?.LastWonRoom is { } won && ReferenceEquals(won, State.CurrentRoom)
-            && ReferenceEquals(RewardsFlow.Pending?.Set.Room, won)
-            && GodotShim.ErrorTotal == _errorBase + 1
-            && GodotShim.LastErrorFull.Contains("CardPileCmd.AddGeneratedCardToCombat(")
-            && GodotShim.LastErrorFull.Contains("AmuletOrbModel.ReturnSourceCardToPile("))
+        if (_inflight.Count == 0 && Selector.Pending == null && AlbertaCalamityAction.ConsumeFinishedPlay(_errorBase))
         {
-            Console.Error.WriteLine($"[post-victory-error] {won.Encounter.Id.Entry} {GodotShim.LastError}");
             _errorBase = GodotShim.ErrorTotal;
             return null;
+        }
+        // A card can finish resolving after CombatWon opened this room's reward selector.
+        if (!CombatManager.Instance.IsInProgress
+            && !CombatManager.Instance.IsStarting && _uiFlows?.LastWonRoom is { } won && ReferenceEquals(won, State.CurrentRoom)
+            && ReferenceEquals(RewardsFlow.Pending?.Set.Room, won))
+        {
+            var error = GodotShim.LastErrorFull;
+            int errorCount = GodotShim.ErrorTotal - _errorBase;
+            bool returningAmulet = errorCount == 1 && error.Contains("CardPileCmd.AddGeneratedCardToCombat(")
+                && error.Contains("AmuletOrbModel.ReturnSourceCardToPile(");
+            // A failed native action can log the same exception from both its task and its
+            // executor. Every outstanding report must share the same origin and follow CombatWon.
+            bool allAfterWin = _uiFlows.ErrorsAtLastWin == _errorBase && GodotShim.ConsecutiveSameError >= errorCount;
+            var origin = error.AsSpan(error.IndexOf('\n') + 1).TrimStart();
+            var caller = origin[(origin.IndexOf('\n') + 1)..].TrimStart();
+            bool expiredTargetList = error.StartsWith("[ERROR] System.NullReferenceException:", StringComparison.Ordinal)
+                && origin.StartsWith(
+                    "at shadowversebydmod.Scripts.Utils.DistributedDamageCmd.InCombatOrder(", StringComparison.Ordinal)
+                && error.Contains("DistributedDamageCmd.Attack(");
+            bool expiredDazed = error.StartsWith("[ERROR] System.InvalidOperationException: Unable to create Dazed without an active combat.", StringComparison.Ordinal)
+                && origin.StartsWith("at shadowversebydmod.Scripts.Cards.CardCraft.Elfin.MoelleGloomyMaiden.OnPlay(", StringComparison.Ordinal);
+            bool expiredPoisonTargets = error.StartsWith(
+                    "[ERROR] System.InvalidOperationException: Collection was modified; enumeration operation may not execute.", StringComparison.Ordinal)
+                && origin.StartsWith("at System.Linq.Enumerable.ListWhereIterator`1.MoveNext()", StringComparison.Ordinal)
+                && caller.StartsWith(
+                    "at shadowversebydmod.Scripts.Powers.LycorisPoisonerPrincessPower.AfterPlayerTurnStart(", StringComparison.Ordinal);
+            // After combat closes, the native multi-card command returns an empty result.
+            // Its single-card wrapper indexes that result for every caller.
+            bool closedCombatHand = error.StartsWith("[ERROR] System.ArgumentOutOfRangeException:", StringComparison.Ordinal)
+                && origin.StartsWith("at System.SZArrayHelper.get_Item[", StringComparison.Ordinal)
+                && caller.StartsWith("at MegaCrit.Sts2.Core.Commands.CardPileCmd.AddGeneratedCardToCombat(", StringComparison.Ordinal);
+            bool rewardCleanup = !CombatOnly && (returningAmulet || (allAfterWin && (expiredTargetList || expiredDazed || expiredPoisonTargets)));
+            bool secondBossPending = _nextEncounter != null && IsVictory && Me.Creature.CurrentHp > 0
+                && !State.IsGameOver && Selector.Pending == null;
+            if (rewardCleanup || (allAfterWin && closedCombatHand && (!CombatOnly || secondBossPending)))
+            {
+                Console.Error.WriteLine($"[post-victory-error] {won.Encounter.Id.Entry} {GodotShim.LastError}");
+                _errorBase = GodotShim.ErrorTotal;
+                return null;
+            }
         }
         return "游戏报错：" + GodotShim.LastError;
     }
@@ -590,9 +622,14 @@ public sealed class RunSession : IDisposable
         var d = new Decision(DecisionKind.CardSelect) { Context = $"选 {min}..{max} 张，已选 {_selected.Count}", Selected = _selected.Count };
         // 升级类选牌（牌组里选牌升级、战斗中从手牌选牌升级等）：候选的对象 B 是这张牌升级后的样子（观测格式版本 9，同游戏界面的升级预览）
         bool upgradeAny = pc.Info?.Method is { } meth && meth.Contains("ForUpgrade");
+        int? remainingEnergy = pc.Info?.EnergyBudget;
+        if (remainingEnergy.HasValue)
+            remainingEnergy -= _selected.Sum(i => Math.Max(0, pc.Options[i].EnergyCost.GetResolved()));
         for (int i = 0; i < pc.Options.Count; i++)
         {
             if (_selected.Contains(i)) continue;
+            if (remainingEnergy is int available && Math.Max(0, pc.Options[i].EnergyCost.GetResolved()) > available)
+                continue;
             int k = i;
             d.Add(ActionKind.SelectCard, "选 " + pc.Options[i].Id.Entry, () =>
             {
@@ -731,7 +768,9 @@ public sealed class RunSession : IDisposable
         }
         var d = new Decision(DecisionKind.Combat) { Context = $"第 {pcs.TurnNumber} 回合" };
         var targets = new List<Creature?> { null };
-        targets.AddRange(cs.Creatures.Where(c => c.IsAlive));
+        // The retail target picker cannot select a resting Mysterian partner.
+        targets.AddRange(cs.Creatures.Where(c => c.IsAlive
+            && (!HeadlessRun.ShadowverseBossesEnabled || !BossPanelReads.IsInactiveMysterianBody(c))));
         IEnumerable<Creature?> ManualTargets(TargetType type) =>
             MinionLib.Targeting.CustomTargetTypeManager.TryGetCustomTargetType(type, out var custom, false) && !custom.IsSingleTarget
                 ? [null] : targets;

@@ -1,0 +1,150 @@
+--- a/Bootstrap.cs
++++ b/Bootstrap.cs
+@@ -40,6 +40,7 @@
+         TestMode.TurnOnInternal();
+         GameShim.Install();
+         ModShim.InstallAfterMods();
++        FaultReference.Install();
+         LocManager.Initialize();
+         AssemblyInfo.Init();        // v0.111.0 起：内容排序（ContentSorter）要先知道哪些类型属于本体
+         ModelDb.Init();
+--- a/GodotShim.cs
++++ b/GodotShim.cs
+@@ -256,6 +256,7 @@
+         if (BenignPrefixes.Any(p => text.TrimStart().StartsWith(p))) { BenignTotal++; return false; }
+         ConsecutiveSameError = key == LastError ? ConsecutiveSameError + 1 : 1;
+         ErrorTotal++; LastError = key; LastErrorFull = text;
++        FaultReference.Error(text);
+         return false;
+     }
+     static IEnumerable<object?> FlattenArgs(object[] args) =>
+--- a/Server.cs
++++ b/Server.cs
+@@ -257,6 +257,8 @@
+                         int a = req.GetProperty("action").GetInt32();
+                         if (a < 0 || a >= decision.Choices.Count) throw new ArgumentOutOfRangeException("action", $"共 {decision.Choices.Count} 个候选，收到 {a}");
+                         tape.Add(a);
++                        if (req.TryGetProperty("fault_reference", out var reference))
++                            FaultReference.Set(reference.GetString()!);
+                         run.Choose(decision, a);
+                         Time("step", sw);
+                     }
+--- a/Engine/RunSession.cs
++++ b/Engine/RunSession.cs
+@@ -561,6 +561,11 @@
+                 return null;
+             }
+         }
++        if (FaultReference.Report(_errorBase, _inflight.Count, Selector.Pending != null))
++        {
++            _errorBase = GodotShim.ErrorTotal;
++            return null;
++        }
+         return "游戏报错：" + GodotShim.LastError;
+     }
+ 
+--- /dev/null
++++ b/FaultReference.cs
+@@ -0,0 +1,102 @@
++using System.Reflection;
++using System.Reflection.Emit;
++using System.Runtime.CompilerServices;
++using System.Text.Json;
++using HarmonyLib;
++using MegaCrit.Sts2.Core.Combat;
++using MegaCrit.Sts2.Core.GameActions;
++using MegaCrit.Sts2.Core.Helpers;
++using MegaCrit.Sts2.Core.Runs;
++
++namespace Sts2Headless;
++
++// Private diagnostic. An explicit final tape step selects the stock interactive executor branch.
++internal static class FaultReference
++{
++    static string mode = "";
++    static GameAction? original;
++    static ActionExecutor? observed;
++    static int began;
++    static int ended;
++    static int branchCalls;
++    static readonly List<string> errors = new();
++
++    public static void Install()
++    {
++        var state = AccessTools.Method(typeof(ActionExecutor), "ExecuteActions")
++            .GetCustomAttribute<AsyncStateMachineAttribute>()!.StateMachineType;
++        GodotShim.H.Patch(AccessTools.Method(state, "MoveNext"),
++            transpiler: new HarmonyMethod(typeof(FaultReference), nameof(Branch)));
++    }
++
++    static IEnumerable<CodeInstruction> Branch(IEnumerable<CodeInstruction> instructions)
++    {
++        int count = 0;
++        foreach (var instruction in instructions)
++        {
++            if (instruction.Calls(AccessTools.PropertyGetter(typeof(NonInteractiveMode), nameof(NonInteractiveMode.IsActive))))
++            {
++                count++;
++                instruction.opcode = OpCodes.Call;
++                instruction.operand = AccessTools.Method(typeof(FaultReference), nameof(UseNonInteractive));
++            }
++            yield return instruction;
++        }
++        if (count != 1) throw new InvalidOperationException("Unexpected stock action branching");
++    }
++
++    static bool UseNonInteractive()
++    {
++        if (mode == "") return NonInteractiveMode.IsActive;
++        branchCalls++;
++        return mode != "retail" && NonInteractiveMode.IsActive;
++    }
++
++    public static void Set(string value)
++    {
++        mode = value;
++        errors.Clear();
++        began = ended = branchCalls = 0;
++        original = null;
++        var executor = RunManager.Instance.ActionExecutor;
++        if (value != "" && executor != observed)
++        {
++            executor.BeforeActionExecuted += action => { if (mode != "") { began++; original = action; } };
++            executor.AfterActionExecuted += action => { if (mode != "") ended++; };
++            observed = executor;
++        }
++    }
++
++    public static void Error(string text)
++    {
++        if (mode != "") errors.Add(text);
++    }
++
++    public static bool Report(int baseline, int pending, bool hasSelector)
++    {
++        if (mode == "") return false;
++        var executor = RunManager.Instance.ActionExecutor;
++        var manager = CombatManager.Instance;
++        var player = RunSession.State.Players[0];
++        var pcs = player.PlayerCombatState;
++        var queued = executor.CurrentlyRunningAction;
++        var queueTask = AccessTools.Field(typeof(ActionExecutor), "_queueTaskCompletionSource")?.GetValue(executor);
++        var task = queueTask?.GetType().GetProperty("Task")?.GetValue(queueTask) as Task;
++        var report = new {mode, began, ended, branchCalls, original = original?.GetType().Name, state = original?.State.ToString(),
++            queued = queued?.GetType().Name, queuedState = queued?.State.ToString(), executor.IsRunning, executor.IsPaused,
++            queueTask = task?.Status.ToString(), manager.IsInProgress, manager.IsStarting, manager.IsEnemyTurnStarted,
++            pending, hasSelector, hp=player.Creature.CurrentHp, turn=pcs?.TurnNumber, hand=pcs?.Hand.Cards.Count,
++            play=pcs?.PlayPile.Cards.Select(c=>c.Id.Entry), total=GodotShim.ErrorTotal-baseline,
++            errors=errors.Select(s=>new {message=s.Split('\n')[0][..Math.Min(220,s.Split('\n')[0].Length)],
++                kind=s.Contains("CalamityPower.BeforeCardPlayed") && s.Contains("AlbertaTheAutumnbladePower.AfterPowerAmountChanged")})};
++        Console.Error.WriteLine("[fault-reference] "+JsonSerializer.Serialize(report));
++        // Inspect actual subsequent actions only when the interactive executor returned on its own.
++        bool completed = mode=="retail" && began>0 && ended==began && queued==null && !executor.IsRunning
++            && pending==0 && !hasSelector && manager.IsInProgress && !manager.IsStarting && !manager.IsEnemyTurnStarted
++            && errors.Count==GodotShim.ErrorTotal-baseline && errors.Count>0 && errors.All(s=>
++                s.Contains("An item with the same key has already been added. Key: CARD.SHADOWVERSEBYDMOD_CARD_ALBERTA_THE_AUTUMNBLADE")
++                && s.Contains("CalamityPower.BeforeCardPlayed") && s.Contains("AlbertaTheAutumnbladePower.AfterPowerAmountChanged"));
++        Set("");
++        return completed;
++    }
++}

@@ -225,6 +225,13 @@ class Obs:
         return int(self.header[16]), int(self.header[17])
 
 
+def enemy_hp(o: Obs) -> tuple[float, float]:
+    """Total current and maximum HP of living creatures on the enemy side."""
+    tokens, features = o.tok_ints, o.tok_feats
+    foes = (tokens[:, 0] == TokenKind.CREATURE) & (tokens[:, 2] == Zone.ENEMY) & (features[:, 3] > 0)
+    return float(features[foes, 0].sum()), float(features[foes, 1].sum())
+
+
 def parse(buf: bytes) -> Obs:
     ver = int(np.frombuffer(buf, dtype=np.int32, count=1)[0])
     if ver not in COMPAT_VERSIONS:

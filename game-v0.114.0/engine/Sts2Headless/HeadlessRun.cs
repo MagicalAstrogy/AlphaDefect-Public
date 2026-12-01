@@ -26,6 +26,7 @@ public static class HeadlessRun
 
     /// <summary>本局指定启用的卡牌体系（reset 带 "archetypes" 时设置，null 则走游戏默认按种子抽取 4 个体系）。</summary>
     public static IReadOnlyList<string>? SelectedArchetypes;
+    public static bool ShadowverseBossesEnabled;
 
     /// <summary>建立一局（到 Launch 为止，不进入第一幕）：全解锁、无修改器，模式按 Mode（默认标准模式）。</summary>
     public static async Task CreateRun(string characterId, int ascension, string seed)
@@ -41,7 +42,9 @@ public static class HeadlessRun
         var state = RunState.CreateForNewRun(new[] { player }, acts.Select(a => a.ToMutable()).ToList(),
             Array.Empty<ModifierModel>(), Mode, isCustom: false, ascension, seed);   // v0.113.0 加了 isCustom（选角色界面的普通局传 false）
         ShadowverseBridge.ApplyRunArchetypes(state, player, SelectedArchetypes);
+        if (ShadowverseBossesEnabled) ShadowverseBosses.Enable(state);
         RunManager.Instance.SetUpNewSingleplayer(state, shouldSave: false);
+        if (ShadowverseBossesEnabled) ShadowverseBosses.CheckRoute(state);
         await RunManager.Instance.FinalizeStartingRelics();
         if (BonusHp != 0)
         {

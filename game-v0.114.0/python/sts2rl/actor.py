@@ -29,16 +29,19 @@ import numpy as np
 import torch
 
 from sts2env import EngineError, VecEnv
-from sts2env.protocol import ActionKind, DecisionKind, TokenKind, Zone
+from sts2env.protocol import ActionKind, DecisionKind, TokenKind, Zone, enemy_hp
 
-from .archetypes import load_archetype_state, matching_snapshots, sample_train_archetypes, snapshot_archetypes
+from .archetypes import FORESTCRAFT_INITIAL_4, is_forestcraft, load_archetype_state, matching_snapshots, sample_train_archetypes, snapshot_archetypes
 from .catalog import Catalog
 from .config import deck_size_ref
 from .curriculum import CombatCurriculum, CurriculumConfig, SnapshotPools
+from .downfall import (ACT_OF, FOCUS_KIND, RUN_KIND, RUN_TRAIN_SEED_PREFIX, TRAINING_BANK, DownfallPractice,
+                       data_path, file_sha256, native_boss_matches, native_run_route, whole_run_request)
 from .features import Ragged, collate_ragged, deck_view
 from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, held_potion_ids, load_state, use_tf32
 from .replay import describe
 from .room_log import RoomLog
+from .archetypes import snapshot_uses_bosses, verified_boss_route
 from .solver_pool import SolverPool
 from . import winprob_online
 from .value_probe import ActorProbe, reward_event
@@ -53,11 +56,14 @@ class Trajectory:
                  "elite_fights", "elite_pots", "boss_pots", "ancient", "cards", "req", "cb_log", "forced", "anc", "seg0", "stage2",
                  "wp_last", "wp_shaped", "wp_rows", "wp_deck", "wp_up", "wp_key",
                  "pg_last", "pg_shaped", "bv_last", "bv_shaped", "pq_v", "pq_entry", "tape", "cx_key", "probe", "gid", "sig", "ms_full",
-                 "co_real", "cb_first", "co_pred", "seg_fill", "det", "srch_ctx", "srch_b3", "fight0", "nv", "archetypes")
+                 "co_real", "cb_first", "co_pred", "seg_fill", "det", "srch_ctx", "srch_b3", "fight0", "nv", "archetypes",
+                 "boss_route", "fought_bosses")
 
     def __init__(self, mode: int, version: int, spec: dict):
         self.mode, self.version, self.spec = mode, version, spec
         self.archetypes = None  # 本局绑定的 4 体系列表（供 SnapshotPools 与开幕快照原样携带）
+        self.boss_route = None
+        self.fought_bosses = []
         self.req = None     # 这一局的 reset 请求（卡住时记进 stuck.jsonl，照着重放可复现）
         self.cb_log = None  # 整局：当前战斗抽中要记房间结果时，开打时的那一半记录（room_log.py）
         self.obs, self.actions, self.logp, self.values, self.rewards = [], [], [], [], []
@@ -521,7 +527,7 @@ _cur_version = [-1]     # 这个采集进程当前用的权重版本：随轨迹
 
 
 def load_weights(net: PolicyValueNet, path: str, current: int, wp: dict | None = None, use_ema: bool = False,
-                 co: dict | None = None) -> tuple[int, float, float]:
+                 co: dict | None = None, policy_stage: dict | None = None) -> tuple[int, float, float]:
     """权重文件 = {"version", "progress", "shaping", "state"}；版本没变就不加载。shaping 为牌组打分奖励的系数（打分头还没训练好时为 0）。
     采集进程每秒查一次：文件修改时间没变就直接返回，不再每次整个读进来（原来这一项占采集进程约 13% 的 CPU）。"""
     try:
@@ -532,6 +538,9 @@ def load_weights(net: PolicyValueNet, path: str, current: int, wp: dict | None =
         _weights_mtime[path] = mtime
     except Exception:
         return current, -1.0, -1.0    # 还没有或正在被替换，下次再试
+    if policy_stage is not None:
+        policy_stage.clear()
+        policy_stage.update(blob.get("boss_stage") or {})
     if blob["version"] != current:
         # use_ema：评测用学习端的滑动平均权重（决策记录 223），文件里没有就用当前参数
         load_state(net, blob["ema_state"] if use_ema and blob.get("ema_state") else blob["state"])
@@ -598,7 +607,12 @@ def luck_ended(o) -> bool:
 def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> None:
     torch.set_num_threads(cfg.actor_threads); use_tf32()
     parent = os.getppid()
-    device = torch.device(cfg.actor_device)
+    if cfg.actor_device == "tpu":
+        from .tpu_actor import TpuActorInference, open_tpu
+        device = open_tpu(cfg.run_dir)
+    else:
+        device = torch.device(cfg.actor_device)
+    group_small_cpu_batches = device.type == "cpu" and is_forestcraft(cfg.character)
     wp = {"net": None, "coef": 0.0, "device": device}     # 胜率势能的模型与系数（随权重换，决策记录 189）
     prog_on = cfg.prog_floor > 0 or any(float(x) > 0 for x in cfg.prog_boss)     # 进度势能（决策记录 191）
     bv_est = None       # 构筑价值势能（决策记录 252）：冻结的模型，采集进程各自在 CPU 上算
@@ -619,8 +633,16 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     w = np.asarray(cfg.boss_act_probs, dtype=float); cur.boss_act_probs = tuple(w / w.sum())
     cur.loss_power = cfg.boss_loss_power
     cur.pq_weight, cur.pq_power, cur.pq_drop, cur.pq_mix = cfg.boss_pq_weight, cfg.boss_pq_power, cfg.boss_pq_drop, cfg.boss_pq_mix
-    pools = SnapshotPools(cfg.snapshot_pool)
-    act_pools = {1: deque(maxlen=cfg.act_start_pool), 2: deque(maxlen=cfg.act_start_pool)}   # 开幕快照（中途开局用）
+    policy_stage = {}
+    downfall = None
+    snapshot_pools = {}
+
+    def pools_for(bosses):
+        if bosses not in snapshot_pools:
+            snapshot_pools[bosses] = (SnapshotPools(cfg.snapshot_pool),
+                                      {act: deque(maxlen=cfg.act_start_pool) for act in (1, 2)})
+        return snapshot_pools[bosses]
+
     arch_state = {"epoch": -1, "phase": None, "mtime": None, "doc": None}
     if cfg.active_archetypes:
         cur.set_archetypes(cfg.active_archetypes, nostalgic_cards=True)
@@ -660,13 +682,16 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     _FH_LABELS[0] = int(cfg.fh_h) if cfg.model.future_head else 0
     version, progress, shaping = -1, cfg.progress_init, 0.0
     while version < 0 and not stop_event.is_set():
-        version, p, sh = load_weights(net, weights_path, version, wp, co=co)
+        version, p, sh = load_weights(net, weights_path, version, wp, co=co, policy_stage=policy_stage)
         _cur_version[0] = version
         if p >= 0:
             progress, shaping = p, sh
         if version < 0:
             time.sleep(0.2)
     net.to(device)
+    tpu_inference = TpuActorInference(net, device) if cfg.actor_device == "tpu" else None
+    if tpu_inference:
+        tpu_inference.weights_loaded()
     if co is not None:
         co["mod"].to(device)
     det_rooms = {r for r in cfg.det_greedy_rooms.split(",") if r}     # 整局里按贪心确定性出手的房间（det），默认空
@@ -694,11 +719,13 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
         if items:
             for item in items:
                 item["archetypes"] = snapshot_archetypes(item["snap"], item.get("archetypes"))
+                item["_boss_mode"] = snapshot_uses_bosses(item["snap"])
             w = np.array([float(x.get("w", 1.0)) for x in items])
             chain.update(mtime=mt, items=items, w=w / w.sum())
             print(f"采集进程 {rank} 读入专项题目 {len(items)} 道", flush=True)
     # 引擎的标准错误（卡住原因、异常堆栈）写到运行目录，便于事后查
-    env = VecEnv(n, log=open(os.path.join(cfg.run_dir, "engine.log"), "ab"), engine=cfg.engine)
+    env = VecEnv(n, log=open(os.path.join(cfg.run_dir, "engine.log"), "ab"), engine=cfg.engine,
+                 recycle_anon_mib=int(os.environ.get("STS2_ACTOR_ENGINE_RECYCLE_MIB", "0")))
     trajs: list[Trajectory | None] = [None] * n
     ready_obs: dict[int, object] = {}
     # 运气校正（config.luck_cv）：在途的推演 {引擎下标: 状态}；推演都回来、真实那一步也回来的，等下一次凑批时一起算价值
@@ -710,26 +737,43 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     bonus_flags = {"bonus_hp": int(cfg.train_bonus_hp)} if cfg.train_bonus_hp else {}
 
     def start(i: int):
-        if i < n_run:
-            spec = {"character": cfg.character, "ascension": 10, "seed": f"R{rank}_{int(rng.integers(1 << 40))}"}
-            if cfg.run_group > 1:       # 同一个种子连续发给 run_group 局（接着空出来的引擎），学习端按种子成组
+        nonlocal downfall
+        bosses = bool(policy_stage)
+        focused = policy_stage.get("kind") == FOCUS_KIND
+        whole_run = policy_stage.get("kind") == RUN_KIND
+        pools, act_pools = pools_for(bosses)
+        if whole_run or (i < n_run and not focused):
+            if whole_run:
+                if not is_forestcraft(cfg.character) or cfg.skip_easy or cfg.train_bonus_hp:
+                    raise ValueError("Downfall whole runs require Forestcraft and native fights and health")
+                seed = f"{RUN_TRAIN_SEED_PREFIX}{rank}-{version}-{int(rng.integers(1 << 62))}"
+                spec = dict(character=cfg.character, ascension=10, seed=seed)
+            else:
+                spec = {"character": cfg.character, "ascension": 10, "seed": f"R{rank}_{int(rng.integers(1 << 40))}"}
+            if not whole_run and cfg.run_group > 1:       # 同一个种子连续发给 run_group 局（接着空出来的引擎），学习端按种子成组
                 if grp["left"] <= 0:
                     grp["seed"], grp["left"] = spec["seed"], cfg.run_group
                 spec["seed"] = grp["seed"]; spec["grp"] = cfg.run_group; grp["left"] -= 1
-            a = int(rng.choice(len(start_p), p=start_p)) if start_p[0] < 1 else 0
+            a = int(rng.choice(len(start_p), p=start_p)) if not whole_run and start_p[0] < 1 else 0
             # privileged：只有训练采集要特权特征（抽牌顺序、预抽的遭遇、怪物抽签推演），只给价值网络；评测、实机、搜索都不要（决策记录 161）
             req = {"op": "reset", "mode": "run", "snapshots": True, "route_summary": cfg.route_summary, "privileged": True,
                    **{k: v for k, v in spec.items() if k != "grp"}}
             req.update(cfg.cut_flags())         # 局面重复截断、跨回合无进展判输（引擎 RunSession.LoopCut、StallTurns）
-            req.update(bonus_flags)             # 训练加血（铁甲战士决策记录第 24 条），关闭时为空
-            ep_arch, arch_kind = sample_train_archetypes(arch_state["doc"], rng) if arch_state["doc"] else (list(cfg.active_archetypes or []), "static")
+            if bosses:
+                req["shadowverse_bosses"] = True
+            if whole_run:
+                req.update(whole_run_request(spec["seed"]))
+                ep_arch, arch_kind = list(FORESTCRAFT_INITIAL_4), "static"
+            else:
+                req.update(bonus_flags)         # 训练加血（铁甲战士决策记录第 24 条），关闭时为空
+                ep_arch, arch_kind = sample_train_archetypes(arch_state["doc"], rng) if arch_state["doc"] else (list(cfg.active_archetypes or []), "static")
             if cfg.model.future_content:
                 req["future_content"] = True    # 整局预生成内容（决策记录 259）：战斗外的帧多出类型 17 的记录，只进价值头
             if cfg.model.oracle:
                 req["oracle"] = True            # 预知记录（决策记录 280）：战斗外的帧多出类型 20 的记录，只进价值头
             if cfg.manual_gold_start is not None and rng.random() < ramp(cfg.manual_gold_start, cfg.manual_gold_span, version):
                 req["auto_gold"] = False        # 金币改由策略领（决策记录 160），按版本逐步提高这样开局的比例
-            pool = matching_snapshots(act_pools.get(a, ()), ep_arch, "_archetypes")
+            pool = () if whole_run else matching_snapshots(act_pools.get(a, ()), ep_arch, "_archetypes")
             if pool:       # 没有本次四体系的开幕快照时，从第一层开局
                 picked_ast = dict(pool[int(rng.integers(len(pool)))])
                 ast_arch = picked_ast.pop("_archetypes", None)
@@ -755,10 +799,20 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
         else:
             cb_arch, _ = sample_train_archetypes(arch_state["doc"], rng) if arch_state["doc"] else (list(cfg.active_archetypes or []), "static")
             spec = None
-            if chain["path"]:
+            solver.shadowverse_bosses = bosses
+            if focused:
+                if downfall is None:
+                    bank = data_path(cfg.downfall_combat_bank or TRAINING_BANK)
+                    if file_sha256(bank) != policy_stage["training_bank_sha256"]:
+                        raise ValueError("Actor's Downfall training bank differs from the learner's")
+                    downfall = DownfallPractice(bank, rng, rank, policy_stage["chain_fraction"])
+                spec = downfall.sample()
+            elif chain["path"]:
                 chain_reload()
-                if chain["items"]:
-                    spec = cur.chain_problem(chain["items"], chain["w"], archetypes=cb_arch or None)
+                choices = [it for it in chain["items"] if it["_boss_mode"] == bosses]
+                if choices:
+                    w = np.array([float(it.get("w", 1.0)) for it in choices])
+                    spec = cur.chain_problem(choices, w / w.sum(), archetypes=cb_arch or None)
             if spec is None:
                 spec = cur.sample(progress, cfg.boss_fraction, pools, cfg.boss_real_share, (cfg.act1_fraction, cfg.act2_fraction, cfg.act3_fraction),
                                   cfg.probe_share, (cfg.act1_elite_share, cfg.act2_elite_share, cfg.act3_elite_share),
@@ -771,7 +825,13 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             trajs[i].archetypes = spec.get("archetypes")
             trajs[i].label_view = view
             trajs[i].pq_v = pv
-            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags(), **bonus_flags}
+            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags()}
+            if bosses:
+                trajs[i].req["shadowverse_bosses"] = True
+            if focused:
+                trajs[i].req["downfall_combat"] = True
+            else:
+                trajs[i].req.update(bonus_flags)
             if value_probe:
                 value_probe.begin(trajs[i])
             env.send(i, trajs[i].req)
@@ -815,6 +875,18 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
 
     def receive(i: int, o) -> None:
         t = trajs[i]
+        bosses = bool(t.req.get("shadowverse_bosses"))
+        pools, act_pools = pools_for(bosses)
+        if bosses and t.hp_start is None and not isinstance(o, EngineError):
+            route = (o.extra or {}).get("shadowverse_boss_route")
+            if not (native_run_route(route) if t.req.get(RUN_KIND) else verified_boss_route(route)):
+                raise RuntimeError("The sampling engine did not confirm the Shadowverse boss route")
+            if t.req.get(RUN_KIND):
+                if o.act != 0:
+                    raise RuntimeError("The Downfall whole run did not start in Act 1")
+                t.boss_route = route
+            if t.req.get("downfall_combat") and not native_boss_matches(o, t.spec, vocab):
+                raise RuntimeError(f"The sampling engine did not start the requested Downfall boss: {t.spec['encounter']}")
         if isinstance(o, EngineError):
             # 引擎报错：这一局按卡住结束（记为失败），开下一局；不让整个采集进程退出
             print(f"采集进程 {rank} 引擎 {i} 报错，本局按卡住结束：{str(o).splitlines()[0][:200]}", flush=True)
@@ -825,6 +897,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             return
         if t.mode == MODE_RUN and o.extra and "combat" in o.extra:
             c = o.extra["combat"]
+            if t.boss_route is not None and c.get("scheduled_boss"):
+                t.fought_bosses.append(c["encounter"])
             t.room, t.cb_hp, t.cb_max = c["room"], o.hp, o.max_hp
             t.fight0 = len(t.obs)
             if srch is not None:
@@ -1004,17 +1078,19 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     last_check = last_labels = time.time()
     try:
         while not stop_event.is_set():
-            for i, o in env.recv_ready(timeout=0.5):
-                reply(i, o)
-            # 凑批：所有在途的引擎都回来，或等满 infer_wait_ms
+            # Send a full TPU batch back to its engines while other games are still advancing.
+            limit = tpu_inference.rows if tpu_inference else None
+            if limit is None or len(ready_obs) < limit:
+                for i, o in env.recv_ready(timeout=0.0 if ready_obs else 0.5):
+                    reply(i, o)
             if ready_obs and env.pending:
                 deadline = time.time() + cfg.infer_wait_ms / 1000
-                while env.pending and time.time() < deadline:
+                while env.pending and (limit is None or len(ready_obs) < limit) and time.time() < deadline:
                     for i, o in env.recv_ready(timeout=max(0.0, deadline - time.time())):
                         reply(i, o)
             if ready_obs:
-                ids = list(ready_obs.keys())
-                obs = [ready_obs[i] for i in ids]
+                ids = list(ready_obs)[:limit]
+                obs = [ready_obs.pop(i) for i in ids]
                 modes = np.array([trajs[i].mode for i in ids])
                 # 整局里的非战斗决策：局面视图拼在同一批后面，一遍前向同时得到打分；
                 # 同一幕内与上一个非战斗决策相比的变化记为上一个决策的奖励
@@ -1023,9 +1099,13 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 # 运气校正的推演帧（config.luck_cv）拼在局面视图之后，同一遍前向得到它们的价值
                 cvo = [b for e in cv_ready for b in e[2]]
                 cvm = np.array([e[0].mode for e in cv_ready for _ in e[2]], dtype=modes.dtype)
-                batch = collate_ragged(Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm]))).to(device)
+                ragged = Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm]))
                 with torch.no_grad():
-                    logits, values, z = net.forward_phi(batch)
+                    if tpu_inference:
+                        logits, values, z = tpu_inference.forward(ragged)
+                    else:
+                        batch = collate_ragged(ragged, group_small_cpu_batches=group_small_cpu_batches).to(device)
+                        logits, values, z = net.forward_phi(batch)
                     values_cv = values[len(ids) + len(views):].float().cpu().numpy() if cvo else None
                     logits, values = logits[:len(ids)], values[:len(ids)]
                     dist = torch.distributions.Categorical(logits=logits)
@@ -1162,7 +1242,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                     if firsts:
                         sub = [obs[k] for k in firsts]
                         with torch.no_grad():
-                            bt = collate_ragged(Ragged.from_obs(sub, np.full(len(sub), MODE_RUN))).to(device)
+                            ragged = Ragged.from_obs(sub, np.full(len(sub), MODE_RUN))
+                            bt = collate_ragged(ragged, group_small_cpu_batches=group_small_cpu_batches).to(device)
                             _, _, _, ex = net.forward_all(bt)
                             co_pw = torch.sigmoid(ex["aux"][:, 0].float()).cpu().numpy()
                             co_vid = np.stack([held_potion_ids(o_) for o_ in sub])
@@ -1279,7 +1360,6 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                             env.send(i, luck_req(st, 0))
                     else:
                         env.send_step(i, a)
-                ready_obs.clear()
             if time.time() - last_check > 1.0:
                 last_check = time.time()
                 sync_archetypes()
@@ -1288,10 +1368,12 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                     solver.refresh()
                 if os.getppid() != parent:       # 学习进程已退出（含被强行终止），不再空转
                     break
-                v, p, sh = load_weights(net, weights_path, version, wp, co=co)
+                v, p, sh = load_weights(net, weights_path, version, wp, co=co, policy_stage=policy_stage)
                 if v != version:
                     version = v; _cur_version[0] = v
                     net.to(device)
+                    if tpu_inference:
+                        tpu_inference.weights_loaded()
                     if co is not None:
                         co["mod"].to(device)
                 if p >= 0:
@@ -1312,6 +1394,8 @@ def save_run_replay(rec_dir: str, keep: int, t: Trajectory, win: bool, final, rn
         seed = t.spec.get("seed")
         head = {"version": t.version, "seed": seed, "time": time.time(), "win": win, "floor": int(final.floor), "act": int(final.act),
                 "combats": [], "steps": len(t.tape), "src": "train", "auto_gold": t.req.get("auto_gold", True) if t.req else True}
+        if (t.req or {}).get("shadowverse_bosses"):
+            head["shadowverse_bosses"] = True
         name = f"v{t.version}_{seed}"
         tmp = os.path.join(rec_dir, f".{name}.tmp")
         with gzip.open(tmp, "wt", encoding="utf-8") as f:
@@ -1381,8 +1465,7 @@ def _enemy_left(o) -> float:
     ti, tf = getattr(o, "tok_ints", None), getattr(o, "tok_feats", None)
     if ti is None or tf is None or not len(ti):
         return 0.0
-    k = (ti[:, 0] == int(TokenKind.CREATURE)) & (tf[:, 5] == 0) & (tf[:, 3] > 0)
-    hp, mx = float(tf[k, 0].sum()), float(tf[k, 1].sum())
+    hp, mx = enemy_hp(o)
     return hp / mx if mx > 0 else 0.0
 
 
@@ -1490,7 +1573,10 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
     if _CO_LABELS[0] and t.mode == MODE_RUN:     # 跳过稳赢战斗的结果头的标签（只用整局里的战斗）
         cm, ch, cv, cy = co_labels(t.obs[s:], after)
         co = {**co, "co_m": cm, "co_hp": ch, "co_vid": cv, "co_y": cy}
-    return {**co, "aux_m": aux_m, "aux_win": aux_win, "aux_hp": aux_hp, "mode": t.mode, "macro": np.array([t.mode == MODE_RUN and is_macro(o) for o in t.obs[s:]], bool),
+    stage = {key: True for key in ("shadowverse_bosses", "downfall_combat") if (t.req or {}).get(key)}
+    if (t.req or {}).get(RUN_KIND):
+        stage.update({RUN_KIND: True, "shadowverse_boss_route": t.boss_route, "run_seed": t.spec["seed"]})
+    return {**co, **stage, "aux_m": aux_m, "aux_win": aux_win, "aux_hp": aux_hp, "mode": t.mode, "macro": np.array([t.mode == MODE_RUN and is_macro(o) for o in t.obs[s:]], bool),
             "phi": np.array(t.phi[s:], np.float32), "ragged": Ragged.from_obs(t.obs[s:], np.full(len(t.obs) - s, t.mode)),
             "actions": np.array(t.actions[s:], np.int64), "logp": np.array(t.logp[s:], np.float32),
             "logp_mu": np.array(t.logp_mu[s:], np.float32), "forced": np.array(t.forced[s:], bool), "anc": np.array(t.anc[s:], bool),
@@ -1585,8 +1671,14 @@ def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
                            else cfg.phi_dmg_weight * ((t.stage2 is not None)
                                                       + (boss_score(t, False, 1.0, first=t.stage2 or 0) if (t.stage2 or 0) < len(t.obs) else 0.0)) / 2),
                      "probe": bool(t.spec.get("probe"))}
+    run_evidence = {}
+    if (t.req or {}).get(RUN_KIND):
+        outcomes = dict(t.bosses)
+        run_evidence = {"fought_bosses": t.fought_bosses, "fought_boss_results": [
+            True if win else outcomes.get(f"{ACT_OF.get(boss)}:{boss}") for boss in t.fought_bosses]}
     _put(out_queue, ("traj", rank, {
         **_steps(t, 0.0, final),
+        **run_evidence,
         "shaped": t.shaped, "phi_label": phi_label, "hp_shaped": t.hp_shaped, "choices": dict(t.choices),
         "pot_wasted": t.pot_wasted, "deck_shaped": t.deck_shaped,
         "dmg_shaped": t.dmg_shaped, "pot_cost": t.pot_cost, "skip_cost": t.skip_cost, "relic_shaped": t.relic_shaped,

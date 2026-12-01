@@ -1,0 +1,19 @@
+[Unit]
+Description=Forestcraft CPU collection for the active Colab learner
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=forestcraft
+Group=forestcraft
+WorkingDirectory=/content/sv_rl
+Environment=DOTNET_TieredPGO=1 DOTNET_EnableWriteXorExecute=0 DOTNET_ROOT=/content/sv_rl/throughput5000/native-3562f7eb9972/release/dotnet STS2_DOTNET=/content/sv_rl/throughput5000/native-3562f7eb9972/release/dotnet/dotnet
+Environment=STS2_GAME_DIR=/content/sv_rl/throughput5000/native-3562f7eb9972/release/game-v0.114.0/game/v0.114.0 STS2_DLL=/content/sv_rl/throughput5000/native-3562f7eb9972/release/game-v0.114.0/engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll STS2_VOCAB=/content/sv_rl/throughput5000/native-3562f7eb9972/release/game-v0.114.0/engine/catalog/vocab.txt STS2_NO_DOWNSIDE_RELICS=/content/sv_rl/throughput5000/native-3562f7eb9972/release/game-v0.114.0/engine/catalog/no_downside_relics.txt
+Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+ExecStart=/content/sv_rl/.venv/bin/python -I -u /content/sv_rl/throughput5000/native-3562f7eb9972/release/game-v0.114.0/tools/remote/remote_actors.py --config /content/sv_rl/train-config.json --run-dir /content/sv_rl/runs/collector --host 127.0.0.1 --port 47321 --token-file /content/sv_rl/.bridge-token --rank0 500 --actors 3 --envs 10 --weight-deltas --device cpu --actor-threads 2 --weight-codec zstd --weight-port 47324
+Restart=on-failure
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=80
+[Install]
+WantedBy=multi-user.target

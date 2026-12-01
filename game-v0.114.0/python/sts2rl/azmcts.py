@@ -21,7 +21,7 @@ import math
 
 import numpy as np
 
-from sts2env.protocol import ActionKind, TokenKind
+from sts2env.protocol import ActionKind, TokenKind, enemy_hp
 
 # 卡牌记录里决定“这是不是同一张牌”的特征列（观测格式.md）：0 费用，1 X 费，2 星费，3 升级次数，4 能否打出，
 # 9 虚无，10 保留，11 消耗，12 不能打出，13 附魔层数，14 苦痛层数，15 固有，18 奇巧，19 永恒
@@ -47,12 +47,6 @@ def action_keys(o) -> list:
         ci = o.cand_ints[k]
         out.append((int(ci[0]), _tok_key(o, int(ci[1])), _tok_key(o, int(ci[2])), int(ci[3])))
     return out
-
-
-def enemy_hp(o) -> tuple[float, float]:
-    """敌人剩余生命与最大生命合计（同 tools/mcts_eval.py）。"""
-    k = np.flatnonzero((o.tok_ints[:, 0] == TokenKind.CREATURE) & (o.tok_feats[:, 5] == 0) & (o.tok_feats[:, 3] > 0))
-    return float(o.tok_feats[k, 0].sum()), float(o.tok_feats[k, 1].sum())
 
 
 def terminal_value(o, hp0: float, enemy_left: float) -> float:

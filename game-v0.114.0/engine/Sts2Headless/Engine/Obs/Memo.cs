@@ -44,6 +44,7 @@ public sealed partial class Observation
     sealed class EncodeMemo
     {
         public readonly Dictionary<(object, object?), PreviewMemo> Preview = new(RefPair.Instance);
+        public readonly Dictionary<(object, object?), List<AbstractModel>> HookListeners = new(RefPair.Instance);
         public readonly Dictionary<(object, object?), int> Plays = new(RefPair.Instance);
         public readonly Dictionary<CardModel, IReadOnlySet<CardKeyword>> Keywords = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<CardModel, bool> CanPlay = new(ReferenceEqualityComparer.Instance);
@@ -61,6 +62,7 @@ public sealed partial class Observation
 
         public void Clear()
         {
+            HookListeners.Clear();
             Preview.Clear(); Plays.Clear(); Keywords.Clear(); CanPlay.Clear(); Cost.Clear(); StarCost.Clear(); Hittable.Clear(); AtkSingle.Clear(); AtkTotal.Clear();
             HittableOf = null; HittableEnemies = null; Off = 0;
             HandSizeOf = null;

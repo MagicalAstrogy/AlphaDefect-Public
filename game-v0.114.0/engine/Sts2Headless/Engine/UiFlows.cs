@@ -42,10 +42,12 @@ public sealed class UiFlows : IDisposable
     /// <summary>本进程内获胜的战斗数（导出到观测头部，供训练端判断战斗结束）。</summary>
     public static int CombatsWon { get; private set; }
     public CombatRoom? LastWonRoom { get; private set; }
+    public int ErrorsAtLastWin { get; private set; }
 
     void OnCombatWon(CombatRoom room)
     {
         LastWonRoom = room;
+        ErrorsAtLastWin = GodotShim.ErrorTotal;
         CombatsWon++;
         if (room.Encounter.ShouldGiveRewards) TaskHelper.RunSafely(room.OfferRoomEndRewards());
         else TaskHelper.RunSafely(RunManager.Instance.ProceedFromTerminalRewardsScreenAsync());   // v0.113.0 原名改成同步包装，异步版加了 Async

@@ -352,7 +352,7 @@ class PolicyValueNet(nn.Module):
         tf, tf14 = _split_v14(tf, kind)
         tf, tf13 = _split_v13(tf, kind)
         tf, tf_new = _split_v11(tf, kind)
-        content = self._content()
+        content = b["actor_content"] if "actor_content" in b else self._content()
         # 按 ID 取行用 F.embedding：反向时按 ID 排序累加，不像下标取值那样在打击、防御这类高频 ID 上抢原子加（显卡上学习曾因此慢了六成）
         e = (self.id_emb(ids.clamp(0, vs - 1)) + self.aux_emb(aux.clamp(0, vs - 1)) + self.kind_emb(kind.clamp(0, self.cfg.n_kinds - 1))
              + self.zone_emb(zone.clamp(0, self.cfg.n_zones - 1)) + self.feat(tf[:, :16]) + self._feat_tail(tf, kind)
@@ -391,7 +391,13 @@ class PolicyValueNet(nn.Module):
                                          + (self.v19_lin(b["glob_v19"]) if self.cfg.obs_v19 and b.get("glob_v19") is not None else 0)).to(e.dtype))
         if b.get("enc_src") is not None and b["enc_src"].numel():
             es = b["enc_src"]; eid = ids[es].clamp(0, vs - 1); ef = b["tok_feats"][es]
-            e = e.index_add(0, b["enc_dst"], (self.enc_next(eid) * ef[:, 5:6] + self.enc_bag(eid) * ef[:, 4:5] + self.enc_seen(eid) * ef[:, 3:4]).to(e.dtype))
+            encounters = (self.enc_next(eid) * ef[:, 5:6] + self.enc_bag(eid) * ef[:, 4:5] + self.enc_seen(eid) * ef[:, 3:4]).to(e.dtype)
+            if b.get("padded_actor"):
+                # Several encounters share a global token. Sum them before adding the token's existing embedding.
+                # On a v6e the fused scatter into the nonzero embedding returned incorrect encounter totals.
+                e = e + torch.zeros_like(e).index_add(0, b["enc_dst"], encounters)
+            else:
+                e = e.index_add(0, b["enc_dst"], encounters)
         d = e.shape[1]
         B, K = b["core_idx"].shape
 
@@ -437,11 +443,20 @@ class PolicyValueNet(nn.Module):
             pad = torch.cat([~cm, no_pad[idx]], 1)
             h = self.norm(self.encoder(x, src_key_padding_mask=pad))
             valid = (~pad).to(h.dtype)[..., None]
-            pos.append(ci[cm]); val.append(h[:, :kg][cm])
+            if b.get("padded_actor"):
+                # In a static actor batch all masked positions point to a scratch token.
+                pos.append(ci.reshape(-1))
+                val.append((h[:, :kg] * valid[:, :kg]).reshape(-1, d))
+            else:
+                pos.append(ci[cm]); val.append(h[:, :kg][cm])
             # .to(g.dtype)：fp32 下是空操作；推理用 bf16 / fp16 自动混合精度时 h 是半精度、g 是 fp32，index_put 要求同类型
             g = g.index_put((idx,), ((h * valid).sum(1) / valid.sum(1).clamp(min=1)).to(g.dtype))
         val = torch.cat(val)
-        ctx = val.new_zeros(e.shape[0], d).index_put((torch.cat(pos),), val)
+        ctx = val.new_zeros(e.shape[0], d)
+        if b.get("padded_actor"):
+            ctx = ctx.index_add(0, torch.cat(pos), val)
+        else:
+            ctx = ctx.index_put((torch.cat(pos),), val)
         g = g + self.dec_emb(b["decision"].clamp(0, self.cfg.n_decisions - 1)) + self.mode_emb(b["mode"].clamp(0, self.cfg.n_modes - 1))
         return e, ctx, g
 
@@ -504,7 +519,8 @@ class PolicyValueNet(nn.Module):
         w = self.content_proj.weight
         if torch.is_grad_enabled():
             return self.content_proj(self.content_table.to(w.dtype))
-        key = (w.data_ptr(), w._version, w.dtype, w.device)
+        storage = id(w) if w.device.type == "xla" else w.data_ptr()
+        key = (storage, w._version, w.dtype, w.device)
         if getattr(self, "_content_key", None) != key:
             self._content_cache = self.content_proj(self.content_table.to(w.dtype))
             self._content_key = key
@@ -548,7 +564,8 @@ class PolicyValueNet(nn.Module):
         act = act + self._cand_v29(b, act)
         zc = torch.cat([ha, hb, act, self._take(g, b["cand_step"])], -1)
         cmac = b["macro"][b["cand_step"]]
-        score = _split(self.cand_mlp, self.cand_mlp_m, zc, cmac)
+        score = _split(self.cand_mlp, self.cand_mlp_m, zc, cmac,
+                       combat_rows=b.get("cand_combat_rows"), macro_rows=b.get("cand_macro_rows"))
         fh = None
         if self.cfg.future_head:    # 未来读数头：读数 detach 后经 fh_res 加到战斗候选的打分上（局外候选不加）
             fh = self.fh_pred(zc.detach() if self.cfg.fh_detach else zc)
@@ -578,10 +595,12 @@ class PolicyValueNet(nn.Module):
             pooled = h.new_zeros(B, h.shape[1]).index_add_(0, b["orc_step"], h * b["orc_w"][:, None].to(h.dtype))
             priv = priv + self.orc_out(pooled).to(priv.dtype)
         x = torch.cat([g, priv], -1)
-        value = _split(self.value_mlp, self.value_mlp_m, x, b["macro"])
+        combat_rows, macro_rows = b.get("step_combat_rows"), b.get("step_macro_rows")
+        value = _split(self.value_mlp, self.value_mlp_m, x, b["macro"], combat_rows=combat_rows, macro_rows=macro_rows)
         extra = {}
         if self.cfg.value_hl:
-            z = _split(self.value_hl, self.value_hl_m, x.detach() if self.cfg.hl_detach else x, b["macro"], self.cfg.hl_bins)
+            z = _split(self.value_hl, self.value_hl_m, x.detach() if self.cfg.hl_detach else x,
+                       b["macro"], self.cfg.hl_bins, combat_rows=combat_rows, macro_rows=macro_rows)
             v_hl = z.float().softmax(-1) @ self.hl_centers
             extra["v_scalar"], extra["hl_logits"] = value, z
             value = value + self.hl_beta.to(value.dtype) * (v_hl.to(value.dtype) - value)     # hl_beta 为 0 时与数值头逐位相同
@@ -787,13 +806,20 @@ def _split_v13(tf: torch.Tensor, kind: torch.Tensor) -> tuple[torch.Tensor, torc
     return tf.masked_fill(m, 0.0), tf * m
 
 
-def _split(f_combat: nn.Module, f_macro: nn.Module, x: torch.Tensor, macro: torch.Tensor, k: int = 0) -> torch.Tensor:
+def _split(f_combat: nn.Module, f_macro: nn.Module, x: torch.Tensor, macro: torch.Tensor, k: int = 0,
+           *, combat_rows: torch.Tensor | None = None, macro_rows: torch.Tensor | None = None) -> torch.Tensor:
     """按行分给两个头：macro 为真的行用局外决策的头，其余用战斗的头。k 为 0 时头输出一个数（返回 [B]），否则输出 k 个（返回 [B, k]）。"""
-    m = macro.nonzero().squeeze(-1); c = (~macro).nonzero().squeeze(-1)
-    yc, ym = f_combat(x[c]), f_macro(x[m])
+    if x.device.type == "xla":
+        result = torch.where(macro[:, None], f_macro(x), f_combat(x))
+        return result if k else result.squeeze(-1)
+    if combat_rows is None or macro_rows is None:
+        macro_rows = macro.nonzero().squeeze(-1)
+        combat_rows = (~macro).nonzero().squeeze(-1)
+    yc, ym = f_combat(x[combat_rows]), f_macro(x[macro_rows])
     if not k:
         yc, ym = yc.squeeze(-1), ym.squeeze(-1)
-    return yc.new_empty((x.shape[0], k) if k else x.shape[0]).index_put((c,), yc).index_put((m,), ym)
+    out = yc.new_empty((x.shape[0], k) if k else x.shape[0])
+    return out.index_put((combat_rows,), yc).index_put((macro_rows,), ym)
 
 
 # 新增的头 → 旧检查点没有它时从哪个头复制（None 为保持随机初始化）

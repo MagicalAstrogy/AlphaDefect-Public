@@ -25,12 +25,17 @@ from sts2env.protocol import FORMAT_VERSION, DecisionKind, TokenKind, Zone, form
 import threading
 
 from .actor import DECK_BINS, MODE_COMBAT, MODE_RUN, deck_bin, merge_counts, run_actor
-from .archetypes import ensure_archetype_state, load_archetype_state, normalize_character, state_path
+from .affinity import local_process
+from .archetypes import (FORESTCRAFT_ID, PHASE_SHADOWVERSE_BOSSES, _atomic_write_json, ensure_archetype_state,
+                         load_archetype_state, normalize_character, state_path)
 from .evaluator import run_evaluator
 from .resources import start_sampler
 from .solver_pool import LabelStats
 from .config import TrainConfig
+from .checkpoint_io import BufferedCheckpointWriter
 from .distill import DistillBuffer
+from .downfall import (ACT_OF, FOCUS_KIND, RUN_KIND, RUN_TRAIN_SEED_PREFIX, data_path, file_sha256,
+                       native_run_result, native_run_route, run_assessment_cases, training_roots)
 from .features import Ragged, collate_ragged
 from .catalog import Catalog
 from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, checkpoint_content_names, load_state, packed_meta, use_tf32, zero_new_vocab
@@ -42,6 +47,35 @@ from . import winprob_online as wpo
 
 # 检查点开始记录词表大小（vocab_n）之前，词表都是 v0.107.1 的 1,873 项
 VOCAB_N_LEGACY = 1873
+
+
+class InductorForward:
+    """Verify that each requested PPO forward actually executes an Inductor graph."""
+
+    def __init__(self, forward):
+        from torch._dynamo.backends.registry import lookup_backend
+
+        inductor = lookup_backend("inductor")
+        self.graph_calls = 0
+
+        def backend(graph, inputs):
+            compiled_graph = inductor(graph, inputs)
+
+            def execute(*args):
+                output = compiled_graph(*args)
+                self.graph_calls += 1
+                return output
+
+            return execute
+
+        self.forward = torch.compile(forward, backend=backend, dynamic=True)
+
+    def __call__(self, batch):
+        before = self.graph_calls
+        output = self.forward(batch)
+        if self.graph_calls == before:
+            raise RuntimeError("learner_compile requested Inductor, but the PPO forward ran eagerly")
+        return output
 
 
 def publish(net, path: Path, version: int, progress: float, shaping: float = 0.0, extra: dict | None = None,
@@ -354,10 +388,32 @@ def gae_macro(values: np.ndarray, rewards: np.ndarray, macro: np.ndarray, lam: f
     ret[idx] = adv[idx] + values[idx]
 
 
+def _take_macro_prefix(pieces: list[dict]) -> tuple[list[dict], float] | None:
+    """Detach all rows preceding the newest forced action, which supplies their bootstrap value."""
+    last = pieces[-1]
+    cuts = np.flatnonzero(last["forced"])
+    if not len(cuts):
+        return None
+    stop = int(cuts[-1])
+    prefix = pieces[:-1]
+    if stop:
+        before = np.arange(stop)
+        after = np.arange(stop, len(last["values"]))
+        def take(idx):
+            return {key: value.select(idx) if key == "ragged" else value[idx] for key, value in last.items()}
+        prefix.append(take(before))
+        pieces[:] = [take(after)]
+    elif prefix:
+        pieces[:] = [last]
+    else:
+        return None
+    return prefix, float(last["values"][stop])
+
+
 def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
     """局外优势跨段计算（决策记录 255）：把这一段的局外决策挪进 pending（并从这一段的入训步里去掉）；这一局的最后一段到了时，
     沿整条局外决策链（γ = 1，两个决策之间的奖励并到前一个上，同 gae_macro）算 λ 优势与目标，返回一条只含局外步的“延后轨迹”，
-    过旧判断用 macro_defer_lag。还没到最后一段时返回 None。"""
+    过旧判断用 macro_defer_lag。macro_release_at_cut 允许在强制探索截断处提前放行已确定的优势。"""
     idx = np.flatnonzero(item["macro"])
     gid = item["gid"]
     if len(idx):
@@ -377,13 +433,26 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
         item["fresh"][idx] = False
     else:
         piece = None
-    ent = pending.setdefault(gid, [time.time(), []])
-    ent[0] = time.time()
+    ent = pending.setdefault(gid, {"pieces": [], "received": 0, "contiguous": True})
+    ent["time"] = time.time()
+    if item["len"]:
+        steps = item["ragged"].header[:, 13]
+        ent["contiguous"] &= int(steps[0]) == ent["received"] and int(steps[-1]) == ent["received"] + item["len"] - 1
+        ent["received"] += item["len"]
     if piece is not None:
-        ent[1].append(piece)
-    if item.get("segment"):
-        return None
-    pieces = pending.pop(gid)[1]
+        ent["pieces"].append(piece)
+    early = bool(item.get("segment"))
+    release_at_cut = getattr(cfg, "macro_release_at_cut", False) and cfg.run_group == 1
+    boot = 0.0
+    if early:
+        if not release_at_cut or not ent["contiguous"] or piece is None:
+            return None
+        ready = _take_macro_prefix(ent["pieces"])
+        if ready is None:
+            return None
+        pieces, boot = ready
+    else:
+        pieces = pending.pop(gid)["pieces"]
     if not pieces:
         return None
     cat = lambda k: np.concatenate([p[k] for p in pieces])
@@ -393,13 +462,75 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
         adv, ret = cat("adv"), cat("ret")
     else:
         adv = np.zeros(n, np.float32); ret = np.zeros(n, np.float32)
-        gae_macro(v, R.astype(np.float32), np.ones(n, bool), cfg.macro_lam, adv, ret, forced, 0.0)
+        gae_macro(v, R.astype(np.float32), np.ones(n, bool), cfg.macro_lam, adv, ret, forced, boot)
     vers = cat("vers")
-    return {"deferred": True, "segment": True, "mode": MODE_RUN, "remote": item.get("remote", False), "len": n,
+    outcome = "stuck" if item.get("stuck") else "win" if item.get("win") else "loss"
+    if early:
+        outcome = "cut_prefix"
+    elif not ent["contiguous"] or ent["received"] != item.get("run_len"):
+        outcome = "partial"
+    elif item.get("start_act"):
+        outcome = "mid_" + outcome
+    result = {"deferred": True, "segment": True, "mode": MODE_RUN, "remote": item.get("remote", False), "len": n,
+            "macro_outcome": outcome,
             "ragged": Ragged.concat([p["ragged"] for p in pieces]), "actions": cat("actions"), "logp": cat("logp"), "logp_mu": cat("logp_mu"),
             "forced": forced, "anc": cat("anc"), "values": v, "rewards": R.astype(np.float32), "vers": vers, "macro": np.ones(n, bool),
-            "adv": adv, "ret": ret, "boot": 0.0, "sig": cat("sig"),
+            "adv": adv, "ret": ret, "boot": boot, "sig": cat("sig"),
             "fresh": (version - vers >= 0) & (version - vers <= cfg.macro_defer_lag)}
+    if release_at_cut:
+        # Keep only small per-row age/act vectors until terminal accounting. Ragged observations
+        # can be freed after this update. The learner records the actual optimizer selection below.
+        receipt = {"act": np.clip(result["ragged"].header[:, 6], 0, 2).astype(np.int8), "vers": vers}
+        result["cut_receipt"] = receipt
+        history = ent.setdefault("cut_receipts", [])
+        history.append(receipt)
+        if not early:
+            result["completed_cuts"] = history
+    return result
+
+
+def deferred_macro_intake(trajs: list[dict], use: np.ndarray) -> dict:
+    """Count released and selected rows by act; cut_prefix counts sequences, terminal groups count games."""
+    by_outcome = {}
+    offset = 0
+    for t in trajs:
+        end = offset + t["len"]
+        if t.get("deferred"):
+            counts = by_outcome.setdefault(t["macro_outcome"], np.zeros((3, 4), dtype=np.int64))
+            acts = np.clip(t["ragged"].header[:, 6], 0, 2)
+            lo, hi = np.searchsorted(use, (offset, end))
+            total = np.bincount(acts, minlength=3)
+            selected = np.bincount(acts[use[lo:hi] - offset], minlength=3)
+            counts[:, 0] += total
+            counts[:, 1] += selected
+            counts[:, 2] += total > 0
+            counts[:, 3] += (total > 0) & (selected == 0)
+        offset = end
+    return {kind: counts.tolist() for kind, counts in by_outcome.items()}
+
+
+def macro_cut_intake(trajs: list[dict], use: np.ndarray, version: int, lag: int) -> dict:
+    """Completed games by act: all rows, used, eligible if held until terminal, games, games empty under each rule."""
+    by_outcome = {}
+    offset = 0
+    for t in trajs:
+        end = offset + t["len"]
+        receipt = t.get("cut_receipt")
+        if receipt is not None:
+            lo, hi = np.searchsorted(use, (offset, end))
+            receipt["selected"] = np.bincount(receipt["act"][use[lo:hi] - offset], minlength=3)
+            if "completed_cuts" in t:
+                parts = t["completed_cuts"]
+                acts = np.concatenate([p["act"] for p in parts])
+                age = version - np.concatenate([p["vers"] for p in parts])
+                total = np.bincount(acts, minlength=3)
+                used = sum(p["selected"] for p in parts)
+                held = np.bincount(acts[(age >= 0) & (age <= lag)], minlength=3)
+                counts = by_outcome.setdefault(t["macro_outcome"], np.zeros((3, 6), dtype=np.int64))
+                counts += np.column_stack((total, used, held, total > 0,
+                                           (total > 0) & (used == 0), (total > 0) & (held == 0)))
+        offset = end
+    return {kind: counts.tolist() for kind, counts in by_outcome.items()}
 
 
 def group_release(members: list, version: int, cfg, acc: dict, c: float = 1.0) -> list[dict]:
@@ -441,18 +572,73 @@ def group_release(members: list, version: int, cfg, acc: dict, c: float = 1.0) -
 
 
 def save_checkpoint(path: Path, net, opt, cfg, version: int, progress: float, total_steps: int, phi_steps: int = 0, vocab_n: int = 0,
-                    extra: dict | None = None) -> None:
+                    extra: dict | None = None, *, writer: BufferedCheckpointWriter | None = None) -> None:
     """先写临时文件再改名：写到一半被终止也不会留下损坏的检查点。vocab_n 为当时的词表大小，游戏更新后据此找出新增的 ID。
     参数里有 NaN、inf 时不存，留着上一份（2026-10-29 第 68,160 版起全成 NaN，崩溃时又把坏模型存了进去，决策记录 173）。"""
     if not params_finite(net):
         print(f"第 {version} 版参数里有非有限值，不保存检查点（保留上一份）", flush=True)
         return
+    state = {"version": version, "progress": progress, "total_steps": total_steps, "phi_steps": phi_steps,
+             "vocab_n": vocab_n, "obs_format": format_for(cfg.character), "state": net.state_dict(),
+             "content_names": list(getattr(net, "content_names", ())), "catalog_version": CATALOG_VERSION,
+             "opt": opt.adam_state_dict() if hasattr(opt, "adam_state_dict") else opt.state_dict(),
+             "config": cfg.to_dict(), **(extra or {})}
+    if writer is not None:
+        writer.save(state)
+        return
     tmp = path.with_suffix(".tmp")
-    torch.save({"version": version, "progress": progress, "total_steps": total_steps, "phi_steps": phi_steps, "vocab_n": vocab_n, "obs_format": format_for(cfg.character), "state": net.state_dict(),
-                "content_names": list(getattr(net, "content_names", ())), "catalog_version": CATALOG_VERSION,
-                "opt": opt.adam_state_dict() if hasattr(opt, "adam_state_dict") else opt.state_dict(),     # 免调度时存成普通 Adam 也能载入的样子
-                "config": cfg.to_dict(), **(extra or {})}, tmp)
+    torch.save(state, tmp)
     os.replace(tmp, path)
+
+
+@torch.no_grad()
+def begin_boss_stage(run_dir, course, version, net, ema, opt, muon):
+    """Start both serving policies at the exact evaluated point. Later optimizer moments belong to the old policy."""
+    import hashlib
+    path = run_dir / "standard_mastered.pt"
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != course["standard_snapshot_sha256"]:
+            raise ValueError("Standard policy differs from its qualifying evaluation")
+        stream.seek(0)
+        state = torch.load(stream, map_location="cpu", weights_only=True)
+    net.load_state_dict(state, strict=True)
+    if ema is not None:
+        for name, value in ema.items():
+            value.copy_(state[name])
+    opt.state.clear()
+    if isinstance(opt, AdamScheduleFree):
+        for group in opt.param_groups:
+            group.update(k=0, weight_sum=0.0, lr_max=-1.0)
+    if muon is not None:
+        for value in muon.buf.values():
+            value.zero_()
+        if muon.sf:
+            muon.sf_k, muon.sf_weight_sum, muon.sf_lr_max = 0, 0.0, -1.0
+            for name, param, _ in muon.items:
+                muon.z[name].copy_(param)
+    return dict(source_version=course["standard_mastered_version"], sha256=digest, first_policy_version=version)
+
+
+def restore_boss_warmup(cfg, checkpoint, opt, muon):
+    remaining = checkpoint.get("boss_warmup_left", 0)
+    if remaining <= 0:
+        return 0
+    previous = checkpoint["config"]
+    completed = max(0, previous["opt_warmup"] - remaining)
+    remaining = max(0, cfg.opt_warmup - completed)
+    schedule = ("opt_warmup", "lr", "lr_decay_until", "lr_final_frac", "optimizer", "muon_lr", "sf_adam", "sf_muon", "sf_lr")
+    if remaining and all(previous.get(key) == getattr(cfg, key) for key in schedule):
+        # Resume at the last completed optimizer update. An explicit new schedule retains
+        # the caller's configured rates and continues from the number of updates completed.
+        saved_adam = checkpoint["opt_sf"] if cfg.sf_adam else checkpoint["opt"]
+        groups = saved_adam["param_groups"]
+        if len(groups) == len(opt.param_groups):
+            for group, saved in zip(opt.param_groups, groups):
+                group["lr"] = saved["lr"]
+        if muon is not None and checkpoint.get("muon"):
+            muon.lr = checkpoint["muon"]["lr"]
+    return remaining
 
 
 def params_finite(net) -> bool:
@@ -521,6 +707,10 @@ def minibatches(data: Ragged, perm: np.ndarray, size: int, device, timing: dict 
 
     def to_dev(v: np.ndarray):
         t = torch.from_numpy(np.ascontiguousarray(v))
+        # NumPy regards an empty or singleton vector as contiguous even with stride zero.
+        # Give optional index/weight vectors the same layout as their longer counterparts.
+        if t.ndim == 1 and t.numel() <= 1 and t.stride(0) != 1:
+            t = t.as_strided(t.shape, (1,))
         return t.pin_memory().to(device, non_blocking=True) if cuda else t.to(device)
 
     def work(w: int):
@@ -533,6 +723,9 @@ def minibatches(data: Ragged, perm: np.ndarray, size: int, device, timing: dict 
                 d = dict(bt.__dict__)
                 if packed:
                     d.update(packed_meta(bt.core_idx, bt.core_mask))
+                    for prefix, mask in (("step", bt.macro), ("cand", bt.macro[bt.cand_step])):
+                        d[prefix + "_combat_rows"] = np.flatnonzero(~mask)
+                        d[prefix + "_macro_rows"] = np.flatnonzero(mask)
                 for k, v in (per_step or {}).items():
                     d[k] = v[idx]
                 with torch.cuda.stream(stream) if cuda else contextlib.nullcontext():
@@ -635,9 +828,42 @@ def phi_holdout(net, items: list[dict], device) -> list[list]:
     return out
 
 
+def _limit_cuda_memory(device, limit_mib):
+    if device.type != "cuda" or not limit_mib:
+        return 0
+    index = torch.cuda.current_device() if device.index is None else device.index
+    total = torch.cuda.get_device_properties(index).total_memory
+    budget = min(total, limit_mib * 2**20)
+    torch.cuda.set_per_process_memory_fraction(budget / total, index)
+    return budget
+
+
 def main(argv=None):
     cfg = TrainConfig.from_args(argv)
+    if cfg.learner_cuda_allocator_mib < 0:
+        raise SystemExit("learner_cuda_allocator_mib must be nonnegative")
+    if cfg.checkpoint_write_ahead < 0:
+        raise SystemExit("checkpoint_write_ahead must be nonnegative")
     cfg.character = normalize_character(cfg.character)
+    focused = bool(cfg.downfall_combat_bank)
+    whole_run = cfg.downfall_full_run
+    if whole_run:
+        if (focused or cfg.character != FORESTCRAFT_ID or cfg.rolling_archetypes
+                or cfg.shadowverse_boss_curriculum or cfg.train_bonus_hp or cfg.skip_easy):
+            raise ValueError("Downfall whole runs require fixed Forestcraft with native fights and health")
+        if cfg.eval_runs and not cfg.eval_use_ema:
+            raise ValueError("Downfall whole-run assessment requires EMA weights")
+        run_bank_path = data_path(cfg.downfall_run_assessment_bank)
+        run_assessment_cases(run_bank_path)
+        run_bank_sha = file_sha256(run_bank_path)
+    elif focused:
+        if cfg.rolling_archetypes or cfg.shadowverse_boss_curriculum or cfg.train_bonus_hp:
+            raise ValueError("Focused Downfall requires fixed archetypes and native player health")
+        if not 0 <= cfg.downfall_chain_fraction < 1:
+            raise ValueError("Downfall chain fraction must be in [0, 1)")
+        bank_path = data_path(cfg.downfall_combat_bank)
+        training_roots(bank_path)
+        bank_sha = file_sha256(bank_path)
     if cfg.value_probe and (cfg.value_probe_every < 1 or cfg.value_probe_grad_every < 1 or cfg.value_probe_samples < 1
                             or not 0 <= cfg.value_probe_episode_frac <= 1 or cfg.value_probe_max_gb <= 0):
         raise SystemExit("价值诊断的频率、样本数、空间上限须为正，整局抽样比例须在 [0,1]")
@@ -656,6 +882,7 @@ def main(argv=None):
               f"复习局比例 {arch_init.get('review_prob', 0.2):.0%}，轮换胜率阈值 {arch_init['rotate_winrate']:.0%}（怀旧+完整牌池常开）", flush=True)
     torch.manual_seed(cfg.seed); torch.set_num_threads(cfg.learner_threads); use_tf32()
     device = torch.device(cfg.learner_device)
+    cuda_budget = _limit_cuda_memory(device, cfg.learner_cuda_allocator_mib)
     if cfg.learner_high_priority_stream and device.type == "cuda":
         learner_stream = torch.cuda.Stream(device=device, priority=-1)
         torch.cuda.set_stream(learner_stream)
@@ -664,7 +891,8 @@ def main(argv=None):
     net.fast = cfg.learner_fast and device.type == "cuda"
     # PPO 小批循环里的前向（learner_compile 时编译；参数与 net 共用，存检查点、牌组打分仍走 net）
     # forward_all 多给分类价值头、辅助头的输出（决策记录 261）
-    fwd = torch.compile(net.forward_all, dynamic=True) if cfg.learner_compile and device.type == "cuda" else net.forward_all
+    compiled_forward = InductorForward(net.forward_all) if cfg.learner_compile and device.type == "cuda" else None
+    fwd = compiled_forward or net.forward_all
     teacher = None      # 战斗锚定（决策记录 267）：冻结的老师网络，只做前向
     if cfg.combat_anchor_coef > 0:
         if not cfg.combat_anchor_ckpt:
@@ -966,9 +1194,41 @@ def main(argv=None):
         print(f"未来读数头：新开（残差最后一层清零，策略输出不变；辅助损失系数 {cfg.fh_coef}、步数 {cfg.fh_h}、学习率 {cfg.fh_lr}"
               f"{'，读 z 的 detach 副本' if cfg.model.fh_detach else '，辅助梯度传回主干'}）", flush=True)
     # 免调度（sf_adam / sf_muon）时发给评测的“ema_state”换成平均点 x：常规评测带 --ema 就评 x（采集端仍用 state，即 y）
-    pub_extra = lambda: {**wp_extra(), **({"ema_state": sf_x_state()} if cfg.sf_adam or cfg.sf_muon else {"ema_state": ema_state()} if ema is not None else {}),
+    boss_stage = (blob.get("boss_stage") if ckpt.exists() else None) or {}
+    if whole_run:
+        if not ckpt.exists() or boss_stage.get("kind") not in (FOCUS_KIND, RUN_KIND):
+            raise ValueError("Downfall whole runs require the existing focused Forestcraft checkpoint")
+        if boss_stage["kind"] == RUN_KIND:
+            if boss_stage["assessment_sha256"] != run_bank_sha:
+                raise ValueError("The checkpoint uses a different sealed Downfall whole-run assessment")
+        else:
+            boss_stage = dict(kind=RUN_KIND, sha256=file_sha256(ckpt), assessment_sha256=run_bank_sha,
+                              first_policy_version=version, first_policy_steps=total_steps)
+        _atomic_write_json(run_dir / "downfall_run_start.json", boss_stage)
+    elif focused:
+        if boss_stage.get("kind") == FOCUS_KIND:
+            if boss_stage["training_bank_sha256"] != bank_sha:
+                raise ValueError("The checkpoint uses a different Downfall training bank")
+            if boss_stage["chain_fraction"] != cfg.downfall_chain_fraction:
+                raise ValueError("The checkpoint uses a different Downfall chain fraction")
+        else:
+            if not ckpt.exists():
+                raise ValueError("Focused Downfall requires a Forestcraft checkpoint to continue")
+            boss_stage = dict(kind=FOCUS_KIND, sha256=file_sha256(ckpt), training_bank_sha256=bank_sha,
+                              chain_fraction=cfg.downfall_chain_fraction,
+                              first_policy_version=version, first_policy_steps=total_steps)
+        _atomic_write_json(run_dir / "downfall_start.json", boss_stage)
+    elif boss_stage:
+        if boss_stage.get("kind") in (FOCUS_KIND, RUN_KIND):
+            raise ValueError("Resume Downfall with its original mode and bank")
+        if not arch_init or arch_init.get("standard_snapshot_sha256") != boss_stage["sha256"]:
+            raise ValueError("Boss-stage checkpoint and curriculum have different source policies")
+        warmup_left = restore_boss_warmup(cfg, blob, opt, muon)
+        if not (run_dir / "boss_stage_start.json").is_file():
+            _atomic_write_json(run_dir / "boss_stage_start.json", dict(boss_stage, total_steps=boss_stage["first_policy_steps"]))
+    pub_extra = lambda: {**({"boss_stage": boss_stage} if boss_stage else {}), **wp_extra(), **({"ema_state": sf_x_state()} if cfg.sf_adam or cfg.sf_muon else {"ema_state": ema_state()} if ema is not None else {}),
                          **co_extra()}
-    ck_extra = lambda: {**({"winprob": wp_state()} if wp_net is not None else {}), **({"ema": {k: v.detach().cpu() for k, v in ema.items()}} if ema is not None else {}),
+    ck_extra = lambda: {**({"boss_stage": boss_stage, "boss_warmup_left": warmup_left} if boss_stage else {}), **({"winprob": wp_state()} if wp_net is not None else {}), **({"ema": {k: v.detach().cpu() for k, v in ema.items()}} if ema is not None else {}),
                         **({"muon": muon.state_dict()} if muon is not None else {}),
                         **({"opt_sf": opt.state_dict()} if cfg.sf_adam else {}),     # 免调度 Adam 自己的状态（Muon 的在 muon 里）
                         **({"sf_x": sf_x_state()} if cfg.sf_adam or cfg.sf_muon else {}),     # 免调度的平均点 x（整个网络）
@@ -990,24 +1250,33 @@ def main(argv=None):
     # local_queue_items 给出时这一级只留这么多条，本机轨迹基本只在缓冲里排队
     q_items = max(64, int(cfg.queue_steps * cfg.batch_steps / cfg.queue_item_steps))
     out_q = ctx.Queue(maxsize=cfg.local_queue_items if cfg.bridge_port and cfg.local_queue_items else q_items); stop = ctx.Event()
-    actors = [ctx.Process(target=run_actor, args=(r, cfg, str(weights_path), out_q, stop), daemon=True) for r in range(cfg.actors)]
+    actors = [local_process(ctx, run_actor, (r, cfg.for_local_actor(r), str(weights_path), out_q, stop), daemon=True)
+              for r in range(cfg.actors)]
     if cfg.eval_runs > 0 and cfg.eval_envs > 0:
         # 评测进程要开自己的工作进程，所以不能是守护进程；它在本进程退出后自行退出（退出时也会被强制结束）
-        actors.append(ctx.Process(target=run_evaluator, args=(cfg, str(weights_path), str(run_dir), stop), daemon=False))
+        actors.append(local_process(ctx, run_evaluator, (cfg, str(weights_path), str(run_dir), stop), daemon=False))
     for p in actors:
         p.start()
     feeder = Feeder(out_q, int(cfg.prefetch_steps * cfg.batch_steps / cfg.queue_item_steps)) if cfg.prefetch_steps > 0 else None
     bridge = None
     if cfg.bridge_port:
         # 双机协同：远程采集机的轨迹直接放进取数线程的本地缓冲（与本机采集进程的轨迹同等对待；缓冲满了就阻塞，对端被 TCP 反压挡住）
-        from .bridge import BridgeServer, load_token
+        from .bridge import BridgeServer, load_token, trajectory_revision
         if feeder is None:
             feeder = Feeder(out_q, q_items)
+        # Existing collectors wait for the authenticated mirror even when the course is frozen.
+        mirror_archetypes = cfg.rolling_archetypes or ((focused or whole_run) and arch_init is not None)
         bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), feeder.buf.put, weights_path,
-                              archetype_path=state_path(run_dir) if cfg.rolling_archetypes else None)
+                              archetype_path=state_path(run_dir) if mirror_archetypes else None,
+                              native_revision=trajectory_revision() if whole_run else None)
         bridge.set_version(version, wire)
         del wire
         print(f"双机协同：在 {cfg.bridge_bind}:{cfg.bridge_port} 等远程采集机", flush=True)
+    def publish_current():
+        data = publish(net, weights_path, version, progress, shaping(), pub_extra(), actor_weights_only=actor_weights_only)
+        if bridge is not None:
+            bridge.set_version(version, data)
+
     sampler_stop = threading.Event(); start_sampler(run_dir, sampler_stop)
     from .value_probe import LearnerProbe
     value_probe = LearnerProbe(cfg) if cfg.value_probe else None
@@ -1032,8 +1301,11 @@ def main(argv=None):
     if cfg.run_group > 1 and not cfg.macro_cross_segment:
         raise SystemExit("run_group > 1 要求 macro_cross_segment（同组的局要按整局算局外优势，决策记录 267）")
     t_last = time.time(); steps_since = 0
+    arch_cur = arch_init
     got_any = False
     card_acc = {"cards": [], "ancient": []}
+    writer = BufferedCheckpointWriter(ckpt, cfg.checkpoint_write_ahead) if cfg.checkpoint_write_ahead else None
+    run_rows = (run_dir / "downfall_run_training.jsonl").open("a", encoding="utf-8") if whole_run else None
     try:
         while total_steps < cfg.total_steps and not stop.is_set():
             # ---- 收集
@@ -1041,10 +1313,11 @@ def main(argv=None):
             # 以前按开局版本整局丢弃，打得越深的局越容易被丢，学不到 Boss 和后几幕。
             # 全部过旧的局不参与学习，但结局照样计入统计（ended），统计才不偏向短局。
             trajs, ended, run_items, n_steps, dropped, stale, n_deferred = [], [], [], 0, 0, 0, 0
+            whole_run_rows = []
             long_kept = 0       # 超长局里本该判过旧、照样入训的步数（long_keep_steps）
             grp_acc: dict = {}
             if cfg.macro_cross_segment:      # 太久等不到最后一段的整局（采集端重启、连接断开）丢掉
-                for g in [g for g, v in macro_pending.items() if time.time() - v[0] > cfg.macro_defer_ttl]:
+                for g in [g for g, v in macro_pending.items() if time.time() - v["time"] > cfg.macro_defer_ttl]:
                     del macro_pending[g]
             for g in [g for g, v in group_pending.items() if time.time() - v[0] > cfg.group_ttl]:     # 等不齐的组按已到的局放行
                 for d in group_release(group_pending.pop(g)[2], version, cfg, grp_acc, group_c):
@@ -1071,6 +1344,25 @@ def main(argv=None):
                 got_any = True
                 if kind == "error":
                     raise RuntimeError(f"采集进程 {rank} 出错：\n{item}")
+                if bool(item.get("shadowverse_bosses")) != bool(boss_stage):
+                    continue
+                if bool(item.get("downfall_combat")) != focused:
+                    continue
+                if bool(item.get(RUN_KIND)) != whole_run:
+                    continue
+                if whole_run:
+                    route = item.get("shadowverse_boss_route")
+                    if (item["mode"] != MODE_RUN or not item.get("run_seed", "").startswith(RUN_TRAIN_SEED_PREFIX)
+                            or not native_run_route(route)):
+                        raise ValueError("Invalid native Downfall whole-run trajectory")
+                    if not item.get("segment"):
+                        if item["start_act"] != 0 or not native_run_result(route, item.get("fought_bosses"), item["win"]):
+                            raise ValueError("Invalid Downfall whole-run terminal record")
+                        whole_run_rows.append(dict(rank=rank, **{k: item[k] for k in (
+                            "gid", "version", "run_seed", "shadowverse_boss_route", "fought_bosses",
+                            "fought_boss_results", "win", "stuck", "floor", "final_act", "run_len")}))
+                if focused and (item["mode"] != MODE_COMBAT or ACT_OF.get(item["encounter"]) != item["act"] or not item["real"]):
+                    raise ValueError("Invalid native Downfall trajectory")
                 item["remote"] = rank >= REMOTE_RANK0       # 远程采集机（bridge.py）的采集进程编号从 REMOTE_RANK0 起
                 if item["mode"] == MODE_RUN:
                     run_items.append(item)
@@ -1199,10 +1491,11 @@ def main(argv=None):
             anc_coef = cfg.combat_anchor_coef * (max(0.0, 1.0 - version / cfg.combat_anchor_until) if cfg.combat_anchor_until else 1.0)
             teacher_on = teacher is not None and anc_coef > 0
             value_only = version < cfg.value_warmup_until
-            if warmup_left > 0:
+            warming_up = warmup_left > 0
+            if warming_up:
                 lr_now = lr_now * (0.1 + 0.9 * (cfg.opt_warmup - warmup_left + 1) / cfg.opt_warmup)
                 warmup_left -= 1
-            if warmup_left > 0 or cfg.lr_decay_until or lr_now != cfg.lr:
+            if warming_up or cfg.lr_decay_until or lr_now != cfg.lr:
                 for g in opt.param_groups:
                     g["lr"] = lr_now * ((cfg.sf_lr or cfg.lr) / cfg.lr if cfg.sf_adam else 1.0)     # 免调度的学习率按同样比例
                 if muon is not None:
@@ -1581,10 +1874,23 @@ def main(argv=None):
                     for k, v in net.state_dict().items():
                         if k in ema:
                             ema[k].lerp_(v.detach().float(), 1.0 - cfg.ema_decay)
-            wire = publish(net, weights_path, version, progress, shaping(), pub_extra(), actor_weights_only=actor_weights_only)
-            if bridge is not None:
-                bridge.set_version(version, wire)
-                del wire
+            transitioned = (not boss_stage and cfg.shadowverse_boss_curriculum and arch_cur
+                            and arch_cur["phase"] == PHASE_SHADOWVERSE_BOSSES
+                            and (run_dir / "standard_mastered.pt").is_file())
+            if transitioned:
+                boss_stage = begin_boss_stage(run_dir, arch_cur, version, net, ema, opt, muon)
+                boss_stage["first_policy_steps"] = total_steps
+                warmup_left = cfg.opt_warmup
+                for buffer in (macro_pending, group_pending, ppg_buf, phi_buf, recent, wp_buf):
+                    buffer.clear()
+                wp_pos = 0
+                group_c = 0.0
+                if distill is not None:
+                    distill = DistillBuffer(cfg)
+                if fh_opt is not None:
+                    fh_opt.state.clear()
+            else:
+                publish_current()
 
             # ---- 记录
             now = time.time(); sps = steps_since / (now - t_last); t_last, steps_since = now, 0
@@ -1611,13 +1917,30 @@ def main(argv=None):
                         cx_counts[f"{src}:{k[15:]}"] = cx_counts.get(f"{src}:{k[15:]}", 0) + c
             run_deaths: dict[str, int] = {}
             run_bosses: dict[str, list[int]] = {}
+            downfall_counts = {}
+            if focused:
+                for t in ended:
+                    key = t["encounter"]
+                    if t["chain"]:
+                        key += "/chain"
+                    c = downfall_counts.setdefault(key, [0, 0, 0, 0])
+                    c[0] += int(t["win"]); c[1] += 1; c[2] += int(t["stuck"]); c[3] += int(t["chain_reached"])
             for t in runs:
                 if t["death"]:
                     run_deaths[t["death"]] = run_deaths.get(t["death"], 0) + 1
                 for k, w in t["bosses"]:
                     b = run_bosses.setdefault(k, [0, 0]); b[0] += int(w); b[1] += 1
-            rec = {"time": round(now, 1), "version": version, "total_steps": total_steps, "sps": round(sps), "episodes": len(ended), "dropped": dropped, "stale_steps": stale, "long_kept": long_kept,
-                   **({"macro_deferred": n_deferred, "macro_pending": len(macro_pending)} if cfg.macro_cross_segment else {}),
+            backend = "eager"
+            if compiled_forward is not None:
+                backend = "inductor" if compiled_forward.graph_calls else "pending"
+            rec = {"ppo_forward_backend": backend, "time": round(now, 1), "version": version, "total_steps": total_steps, "sps": round(sps), "episodes": len(ended), "dropped": dropped, "stale_steps": stale, "long_kept": long_kept,
+                   **({FOCUS_KIND: downfall_counts} if focused else {}),
+                   **({RUN_KIND: {"episodes": len(whole_run_rows), "wins": sum(row["win"] for row in whole_run_rows),
+                                   "stuck": sum(row["stuck"] for row in whole_run_rows)}} if whole_run else {}),
+                   **({"macro_deferred": n_deferred, "macro_pending": len(macro_pending),
+                       "macro_terminal_intake": deferred_macro_intake(trajs, use)} if cfg.macro_cross_segment else {}),
+                   **({"macro_cut_intake": macro_cut_intake(trajs, use, version - 1, cfg.macro_defer_lag)}
+                      if cfg.macro_release_at_cut and cfg.macro_cross_segment and cfg.run_group == 1 else {}),
                    # 同种子成组采集（决策记录 267）：放行的组数与到齐的组数、局外步数、有同伴的步数与平均同伴数、有同伴的步上调整前后优势的均方根、
                    # 各局第一次没有同伴的局外步序号与层数（中位）、还在等的组数
                    **({"group": {"groups": grp_acc.get("groups", 0), "full": grp_acc.get("full", 0), "steps": grp_acc.get("steps", 0),
@@ -1695,6 +2018,15 @@ def main(argv=None):
                    "stuck": int(sum(t["stuck"] for t in ended)), "progress": round(progress, 3),
                    "lag": round(float(np.mean([version - 1 - t["vers"][-1] for t in ended])), 2),
                    "t_collect": round(t_collect, 2), "t_learn": round(t_learn, 2), "t_prep": round(t_prep, 2), "t_ppo": round(t_ppo, 2), "t_mb_wait": round(timing.get("wait", 0.0), 2), "epochs": epochs_done, **{k: round(v, 4) for k, v in stats.items()}}
+            if cuda_budget:
+                memory = torch.cuda.memory_stats(device.index)
+                rec["learner_allocator"] = {
+                    "budget_bytes": cuda_budget,
+                    "peak_allocated_bytes": memory["allocated_bytes.all.peak"],
+                    "peak_reserved_bytes": memory["reserved_bytes.all.peak"],
+                    "allocation_retries": memory["num_alloc_retries"],
+                    "ooms": memory["num_ooms"],
+                }
             if flush_cards:
                 card_acc = {"cards": [], "ancient": []}
             arch_cur, _ = load_archetype_state(run_dir)
@@ -1703,33 +2035,56 @@ def main(argv=None):
                 rec["archetype_epoch"] = arch_cur.get("epoch", 0)
                 rec["archetypes"] = arch_cur.get("focus") or arch_cur.get("active")
             log.write(json.dumps(rec, ensure_ascii=False) + "\n"); log.flush()
-            (run_dir / "status.json").write_text(json.dumps({
+            if whole_run_rows:
+                run_rows.writelines(json.dumps(dict(ppo_version=version, **row), separators=(",", ":")) + "\n"
+                                    for row in whole_run_rows)
+                run_rows.flush()
+            _atomic_write_json(run_dir / "status.json", {
                 "time": now, "started_at": started_at, "version": version, "total_steps": total_steps, "sps": round(sps),
                 "progress": progress, "pid": os.getpid(), "actors": cfg.actors, "envs_per_actor": cfg.envs_per_actor,
                 "character": cfg.character,
+                **({"training_mode": boss_stage["kind"]} if focused or whole_run else {}),
                 **({"archetype_phase": arch_cur.get("phase", "frontier"), "archetype_epoch": arch_cur.get("epoch", 0),
                     "archetypes": arch_cur.get("focus") or arch_cur.get("active"), "archetype_retired": arch_cur.get("retired"),
                     "archetype_locked": arch_cur.get("locked"), "mastery_streak": arch_cur.get("mastery_streak", 0),
                     "mastered": arch_cur.get("mastered", False)} if arch_cur and (arch_cur.get("focus") or arch_cur.get("active")) else {}),
-                "learner_device": cfg.learner_device, "actor_device": cfg.actor_device, "model": cfg.to_dict()["model"]}, ensure_ascii=False), encoding="utf-8")
+                "learner_device": cfg.learner_device, "actor_device": cfg.actor_device, "model": cfg.to_dict()["model"],
+                "ppo_forward_backend": backend, "learner_compile_requested": cfg.learner_compile,
+                "inductor_graph_calls": compiled_forward.graph_calls if compiled_forward else 0})
             if version % cfg.log_every == 0:
                 print(" ".join(f"{k}={v}" for k, v in rec.items() if k not in ("run_floors", "run_choices", "run_deaths", "run_bosses", "phi_fresh", "run_ancient", "run_cards", "run_fresh_kind",
                                                                             "explore_td", "explore_runs", "lag_split", "rank_lag", "cur", "macro_eff", "macro_diag", "boss_deck", "health", "archetypes")), flush=True)
-            if version % cfg.save_every == 0:
+            if transitioned:
+                # Finish the old generation's queued disk writes and commit the initial boss
+                # policy before any sampler can use this version.
+                if writer is not None:
+                    writer.flush()
                 save_checkpoint(ckpt, net, opt, cfg, version, progress, total_steps, phi_steps, vocab_n, ck_extra())
+                _atomic_write_json(run_dir / "boss_stage_start.json", dict(boss_stage, total_steps=total_steps))
+                publish_current()
+            elif version % cfg.save_every == 0:
+                save_checkpoint(ckpt, net, opt, cfg, version, progress, total_steps, phi_steps, vocab_n, ck_extra(), writer=writer)
     finally:
         stop.set()
+        if run_rows is not None:
+            run_rows.close()
         if value_probe:
             value_probe.writer.close()
         sampler_stop.set()
         if feeder:
             feeder.stop.set()
-        save_checkpoint(ckpt, net, opt, cfg, version, progress, total_steps, phi_steps, vocab_n, ck_extra())
-        for p in actors:
-            p.join(timeout=10)
-            if p.is_alive(): p.kill()
-        try: weights_path.unlink()
-        except OSError: pass
+        try:
+            try:
+                if writer is not None:
+                    writer.close()
+            finally:
+                save_checkpoint(ckpt, net, opt, cfg, version, progress, total_steps, phi_steps, vocab_n, ck_extra())
+        finally:
+            for p in actors:
+                p.join(timeout=10)
+                if p.is_alive(): p.kill()
+            try: weights_path.unlink()
+            except OSError: pass
 
 
 if __name__ == "__main__":

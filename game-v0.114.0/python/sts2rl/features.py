@@ -237,7 +237,7 @@ class Ragged:
 
 
 CORE_BUCKETS = (12, 24, 48)     # 注意力分组的核心数上界；最后一组不设上界
-MIN_GROUPED = 256               # 小批（采集进程推理）不分组：多几次小算子调用反而更慢
+MIN_GROUPED = 256               # 大批按固定的核心数上界分组
 
 
 def _pad_header(h: np.ndarray) -> np.ndarray:
@@ -269,7 +269,7 @@ def _add_boss_refs(r: Ragged) -> Ragged:
     return Ragged(h, ti, tf, tp, off, r.cand_ints, r.cand_feats, r.cand_off, r.modes())
 
 
-def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
+def collate_ragged(r: Ragged, attend: bool | None = None, *, group_small_cpu_batches: bool = False) -> Batch:
     """全向量化的组批（无逐条 Python 循环）。attend：局外帧扩展注意力（决策记录 262），None 时用 ATTEND（建网时按配置设好）。"""
     if r.header.shape[1] < HEADER_INTS:
         r = dataclasses.replace(r, header=_pad_header(r.header))
@@ -333,7 +333,7 @@ def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
                  core_idx, core_mask, r.cand_ints.astype(np.int64), squash(r.cand_feats).astype(np.float32), step_c, loc_c,
                  ref(1), ref(2), n_cand > 0, draw, step_t[draw], draw_w, draw_wsum,
                  r.header[:, 1].astype(np.int64), r.modes().astype(np.int64), macro_rows(r.header, r.modes()),
-                 glob_tok, r.header[step_t[glob_tok], 16:18].astype(np.int64), M, _groups(n_core, K),
+                 glob_tok, r.header[step_t[glob_tok], 16:18].astype(np.int64), M, _groups(n_core, K, group_small_cpu_batches),
                  glob_hist=squash(r.header[step_t[glob_tok], 18:21].astype(np.float32)),
                  glob_last=r.header[step_t[glob_tok], 21:23].astype(np.int64),
                  glob_stage=r.header[step_t[glob_tok], 24:26].astype(np.float32),
@@ -392,8 +392,29 @@ def macro_rows(header: np.ndarray, modes: np.ndarray) -> np.ndarray:
     return (modes == 1) & (header[:, 11] == 0) & ~np.isin(header[:, 1], [DecisionKind.COMBAT, DecisionKind.GAME_OVER, DecisionKind.STUCK])
 
 
-def _groups(n_core: np.ndarray, K: int) -> list:
+def _small_cpu_groups(n_core: np.ndarray, width: int):
+    count = len(n_core)
+    if count < 2 or count * width - int(n_core.sum()) < 24:
+        return None
+    lengths = np.sort(n_core)
+    splits = np.flatnonzero(lengths[1:] != lengths[:-1]) + 1
+    if not len(splits):
+        return None
+    # Dividing after a short row saves this many padded tokens across the shorter group.
+    savings = splits * (width - lengths[splits - 1])
+    best = int(savings.argmax())
+    if savings[best] < max(24, 0.35 * count * (width + N_POOLS)):
+        return None
+    cutoff = int(lengths[splits[best] - 1])
+    return [(np.flatnonzero(n_core <= cutoff), max(1, cutoff)), (np.flatnonzero(n_core > cutoff), width)]
+
+
+def _groups(n_core: np.ndarray, K: int, group_small_cpu_batches: bool = False) -> list:
     if len(n_core) < MIN_GROUPED:
+        if group_small_cpu_batches:
+            split = _small_cpu_groups(n_core, K)
+            if split is not None:
+                return split
         return [(np.arange(len(n_core)), K)]
     bucket = np.searchsorted(np.array(CORE_BUCKETS), n_core)
     out = []

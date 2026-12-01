@@ -36,7 +36,11 @@ public static class PerfPatches
         P(nameof(CombatState.Creatures), nameof(CreaturesPrefix));
         P(nameof(CombatState.PlayerCreatures), nameof(PlayerCreaturesPrefix));
         P(nameof(CombatState.Players), nameof(PlayersPrefix));
-        if (Environment.GetEnvironmentVariable("STS2_NO_PERF_HOOKS") == null) HookListenerPool.Install(h);
+        if (Environment.GetEnvironmentVariable("STS2_NO_PERF_HOOKS") == null)
+        {
+            HookListenerPool.Install(h);
+            Observation.InstallHookListenerMemo(h);
+        }
         SlugifyCache.Install(h);
     }
 

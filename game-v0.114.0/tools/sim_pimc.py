@@ -62,7 +62,7 @@ def combat_over(o: Obs) -> bool:
 
 def enemy_left(o: Obs) -> float:
     """活着的敌人剩余生命占最大生命的比例（战斗结束那一帧没有敌人记录，推演时每步记下）。"""
-    k = np.flatnonzero((o.tok_ints[:, 0] == TokenKind.CREATURE) & (o.tok_feats[:, 5] == 0) & (o.tok_feats[:, 3] > 0))
+    k = _enemies(o)
     hp, mx = float(o.tok_feats[k, 0].sum()), float(o.tok_feats[k, 1].sum())
     return hp / mx if mx > 0 else 0.0
 
@@ -152,7 +152,11 @@ def _tok_desc(o: Obs, t: int, enemies: list[int], loose: bool = False) -> tuple:
         star = (int(f[2]),) if int(o.header[0]) >= 20 and zone == Zone.HAND else ()
         return (kind, vid, int(f[3]), aux, int(f[0]), zone) + star
     if kind == TokenKind.CREATURE:
-        return (kind, "P") if f[5] != 0 else (kind, "E", enemies.index(t) if t in enemies else -1, vid)
+        if f[5] != 0:
+            return (kind, "P")
+        if zone == Zone.ALLY:
+            return (kind, "A", aux, vid)
+        return (kind, "E", enemies.index(t) if t in enemies else -1, vid)
     if kind == TokenKind.POTION:
         return (kind, vid, int(f[0]))
     return (kind, vid, zone)
@@ -162,12 +166,15 @@ def cand_keys(o: Obs, loose: bool = False) -> list[tuple]:
     """每个候选的语义键；一模一样的候选（两张同样的牌）加序号区分，按出现先后对应。"""
     en = _enemies(o)
     keys, seen = [], {}
-    for c in o.cand_ints:
+    for i, c in enumerate(o.cand_ints):
         b = int(c[2])
         # 升级类选牌的对象 B 是“升级后的复制品”（区域 12），sts2-sim 现在不给（协议.md 第六节）；它不区分候选，不进键
         if 0 <= b < len(o.tok_ints) and int(o.tok_ints[b, 2]) == Zone.UPGRADE_PREVIEW:
             b = -1
         k = (int(c[0]), int(c[3]), _tok_desc(o, int(c[1]), en, loose), _tok_desc(o, b, en, loose))
+        if c[0] == ActionKind.RIGHT_CLICK_POWER and o.header[0] >= 30:
+            # v30 stores the power amount, occurrence on this creature and acting combat ID.
+            k += tuple(o.cand_feats[i, :3].tolist())
         n = seen.get(k, 0); seen[k] = n + 1
         keys.append(k + (n,))
     return keys

@@ -37,6 +37,7 @@ public sealed class CombatSpec
     public string? PrevEncounter { get; set; }
     /// <summary>Shadowverse 角色本场战斗启用的卡牌体系 ID 列表（如 ["combo","fairy","evolution","unkilling"]）。</summary>
     public List<string>? Archetypes { get; set; }
+    public bool? ShadowverseBosses { get; set; }
 }
 
 public sealed class CardSpec
@@ -49,6 +50,8 @@ public static class CombatSetup
 {
     public static async Task Start(CombatSpec spec)
     {
+        HeadlessRun.ShadowverseBossesEnabled = spec.ShadowverseBosses
+            ?? (Snapshot.UsesShadowverseBosses(spec.PlayerSnapshot) || HeadlessRun.ShadowverseBossesEnabled);
         HeadlessRun.SelectedArchetypes = Snapshot.ArchetypeData(spec.PlayerSnapshot)?.SelectedArchetypeIds ?? spec.Archetypes;
         await HeadlessRun.CreateRun(spec.Character, spec.Ascension, spec.Seed);
         var state = RunManager.Instance.DebugOnlyGetState()!;
@@ -93,6 +96,7 @@ public static class CombatSetup
             "weak" => act.AllWeakEncounters,
             "regular" => act.AllRegularEncounters,
             "elite" => act.AllEliteEncounters,
+            "boss" when HeadlessRun.ShadowverseBossesEnabled => [act.BossEncounter],
             "boss" => act.AllBossEncounters,
             _ => new[] { ModelDb.GetById<EncounterModel>(new ModelId("ENCOUNTER", spec.Encounter.Replace("ENCOUNTER.", ""))) },
         };

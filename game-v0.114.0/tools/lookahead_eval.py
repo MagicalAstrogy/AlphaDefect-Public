@@ -26,7 +26,7 @@ import torch  # noqa: E402
 
 from sts2env import Sts2Env, VecEnv  # noqa: E402
 from sts2env.env import EngineError  # noqa: E402
-from sts2env.protocol import ActionKind, DecisionKind, TokenKind, parse  # noqa: E402
+from sts2env.protocol import ActionKind, DecisionKind, enemy_hp, parse  # noqa: E402
 from sts2rl.actor import MODE_COMBAT, MODE_RUN  # noqa: E402
 from sts2rl.catalog import Catalog  # noqa: E402
 from sts2rl.features import Ragged, collate_ragged  # noqa: E402
@@ -40,11 +40,6 @@ def logits_of(net, device, obs: list, mode: int) -> list[np.ndarray]:
         lg, _ = net(collate_ragged(Ragged.from_obs(obs, np.array([mode] * len(obs)))).to(device))
     lg = lg.float().cpu().numpy()
     return [lg[k, : o.num_actions] for k, o in enumerate(obs)]
-
-
-def enemy_hp(o) -> tuple[float, float]:
-    k = np.flatnonzero((o.tok_ints[:, 0] == TokenKind.CREATURE) & (o.tok_feats[:, 5] == 0) & (o.tok_feats[:, 3] > 0))
-    return float(o.tok_feats[k, 0].sum()), float(o.tok_feats[k, 1].sum())
 
 
 def fights(env: VecEnv, net, device, specs: list[dict]) -> list[float]:

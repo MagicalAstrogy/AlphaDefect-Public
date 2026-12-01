@@ -85,8 +85,11 @@ public sealed partial class Observation
     }
 
     /// <summary>出牌候选 8 的卡面格挡部分：每次打出 BlockGains 次，第一次带拉伸、重放不带（见 PbNoStretch）。</summary>
-    static float CardBlockTotal(CardModel c, float pb, int plays) =>
-        plays <= 1 ? pb * plays * BlockGains(c) : BlockGains(c) * (pb + (plays - 1) * PbNoStretch(c, pb));
+    static float CardBlockTotal(CardModel c, float pb, int plays)
+    {
+        plays = ImmediateEffectPlays(c, plays);
+        return plays <= 1 ? pb * plays * BlockGains(c) : BlockGains(c) * (pb + (plays - 1) * PbNoStretch(c, pb));
+    }
 
     static bool IsFreePower(AbstractModel l) => l is FreeAttackPower or FreeSkillPower or FreePowerPower;
 

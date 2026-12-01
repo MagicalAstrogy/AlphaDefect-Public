@@ -46,10 +46,18 @@ class TrainConfig:
     archetype_min_versions: int = 1
     archetype_mastery_streak: int = 3
     stop_on_archetype_mastery: bool = False
+    shadowverse_boss_curriculum: bool = False
+    downfall_combat_bank: str = ""
+    downfall_assessment_bank: str = ""
+    downfall_chain_fraction: float = 0.10
+    downfall_full_run: bool = False
+    downfall_run_assessment_bank: str = ""
     # 规模（租用机上按 calibrate.py 的结果设置）
     actors: int = 2                 # 采集进程数
     envs_per_actor: int = 6         # 每个采集进程管理的引擎进程数
     actor_device: str = "cpu"       # 采集进程的推理设备：cpu 或 cuda
+    local_cpu_actors: int = 0       # 本机末尾多少个采集进程使用 CPU 推理
+    local_cpu_actor_threads: int = 2
     learner_device: str = "cpu"     # 学习进程的设备
     actor_threads: int = 1          # 采集进程的 torch 线程数（CPU 推理时）
     learner_threads: int = 4
@@ -125,6 +133,7 @@ class TrainConfig:
     learner_fast: bool = False
     learner_compile: bool = False
     learner_high_priority_stream: bool = False
+    learner_cuda_allocator_mib: int = 0  # PPO 进程的 PyTorch 显存分配上限。0 使用设备默认值。
     collate_workers: int = 1        # 学习时组批的线程数（2026-10-28，决策记录 158）：去掉主机同步后学习快了，单线程组批跟不上，主线程每批等约 1.2 秒
     target_kl: float = 0.02         # 一遍训练后近似 KL 超过 1.5 倍此值就停止本轮更新
     max_policy_lag: int = 3         # 轨迹的策略版本比当前落后超过这个数就丢弃
@@ -403,6 +412,9 @@ class TrainConfig:
     macro_cross_segment: bool = False
     macro_defer_lag: int = 12
     macro_defer_ttl: float = 1800.0
+    # Once forced exploration cuts the macro GAE chain, earlier targets are final.
+    # Submit those rows as soon as their segment arrives. Group baselines still need complete games.
+    macro_release_at_cut: bool = False
     # 只训局外（决策记录 267，默认关）：combat_greedy 时整局里的战斗一律取概率最大的动作（局外照常采样）；macro_only_pi 时策略损失与熵奖励只算局外步，
     # 战斗步只按 combat_value_frac 抽样训价值头与辅助头；combat_anchor_coef > 0 时战斗步另加 KL(老师 ‖ 当前)，老师为 combat_anchor_ckpt 里冻结的权重
     # （上线那一刻的网络），让共享主干被局外梯度改动时战斗输出不漂。
@@ -573,6 +585,7 @@ class TrainConfig:
     # 其他
     total_steps: int = 10_000_000
     save_every: int = 20            # 每隔多少次更新存检查点
+    checkpoint_write_ahead: int = 0  # 内存中最多同时暂存几份完整检查点，按生成顺序落盘。0 表示同步写入。
     log_every: int = 1
     seed: int = 0
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -603,6 +616,9 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
+            if f.name == "shadowverse_boss_curriculum":
+                p.add_argument("--shadowverse-boss-curriculum", action=argparse.BooleanOptionalAction, default=None)
+                continue
             p.add_argument("--" + f.name.replace("_", "-"), type=_arg_type(getattr(cfg, f.name)), default=None)
         for f in dataclasses.fields(ModelConfig):
             p.add_argument("--model-" + f.name.replace("_", "-"), type=_arg_type(getattr(cfg.model, f.name)), default=None)
@@ -629,6 +645,15 @@ class TrainConfig:
         if is_forestcraft(cfg.character):
             cfg.nostalgic_cards = cfg.full_card_pool = True
         return cfg
+
+    def for_local_actor(self, rank: int) -> "TrainConfig":
+        if not 0 <= self.local_cpu_actors <= self.actors:
+            raise ValueError("local_cpu_actors must be between zero and actors")
+        if self.local_cpu_actors and rank >= self.actors - self.local_cpu_actors:
+            if self.local_cpu_actor_threads < 1:
+                raise ValueError("local_cpu_actor_threads must be positive")
+            return dataclasses.replace(self, actor_device="cpu", actor_threads=self.local_cpu_actor_threads)
+        return self
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)

@@ -170,7 +170,10 @@ class Runner:
             raw = w.recv()
         except EngineError as e:
             return None, None, str(e)[:200]
-        return parse(raw), raw, None
+        frame = parse(raw)
+        if w is not self.real and frame.stuck:
+            return None, None, "推演引擎卡住"
+        return frame, raw, None
 
     def gated(self, p: np.ndarray) -> bool:
         n = len(p)

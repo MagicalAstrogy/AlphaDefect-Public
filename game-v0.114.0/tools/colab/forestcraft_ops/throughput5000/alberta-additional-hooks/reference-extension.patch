@@ -1,0 +1,19 @@
+--- a/engine/Sts2Headless/FaultReference.cs
++++ b/engine/Sts2Headless/FaultReference.cs
+@@ -88,14 +88,14 @@
+             pending, hasSelector, hp=player.Creature.CurrentHp, turn=pcs?.TurnNumber, hand=pcs?.Hand.Cards.Count,
+             play=pcs?.PlayPile.Cards.Select(c=>c.Id.Entry), total=GodotShim.ErrorTotal-baseline,
+             errors=errors.Select(s=>new {message=s.Split('\n')[0][..Math.Min(220,s.Split('\n')[0].Length)],
+-                kind=s.Contains("CalamityPower.BeforeCardPlayed") && s.Contains("AlbertaTheAutumnbladePower.AfterPowerAmountChanged")})};
++                kind=(s.Contains("CalamityPower.BeforeCardPlayed") || s.Contains("StranglePower.BeforeCardPlayed") || s.Contains("RupturePower.BeforeCardPlayed")) && s.Contains("AlbertaTheAutumnbladePower.AfterPowerAmountChanged")})};
+         Console.Error.WriteLine("[fault-reference] "+JsonSerializer.Serialize(report));
+         // Inspect actual subsequent actions only when the interactive executor returned on its own.
+         bool completed = mode=="retail" && began>0 && ended==began && queued==null && !executor.IsRunning
+             && pending==0 && !hasSelector && manager.IsInProgress && !manager.IsStarting && !manager.IsEnemyTurnStarted
+             && errors.Count==GodotShim.ErrorTotal-baseline && errors.Count>0 && errors.All(s=>
+                 s.Contains("An item with the same key has already been added. Key: CARD.SHADOWVERSEBYDMOD_CARD_ALBERTA_THE_AUTUMNBLADE")
+-                && s.Contains("CalamityPower.BeforeCardPlayed") && s.Contains("AlbertaTheAutumnbladePower.AfterPowerAmountChanged"));
++                && (s.Contains("CalamityPower.BeforeCardPlayed") || s.Contains("StranglePower.BeforeCardPlayed") || s.Contains("RupturePower.BeforeCardPlayed")) && s.Contains("AlbertaTheAutumnbladePower.AfterPowerAmountChanged"));
+         Set("");
+         return completed;
+     }

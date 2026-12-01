@@ -35,6 +35,8 @@ FORESTCRAFT_ALL_10 = FORESTCRAFT_INITIAL_4 + FORESTCRAFT_LOCKED_6
 
 PHASE_FRONTIER = "frontier"
 PHASE_ALL_UNLOCKED = "all_unlocked"
+PHASE_SHADOWVERSE_BOSSES = "shadowverse_bosses"
+MIXED_PHASES = (PHASE_ALL_UNLOCKED, PHASE_SHADOWVERSE_BOSSES)
 
 STATE_FILENAME = "archetypes_state.json"
 ROTATIONS_FILENAME = "archetype_rotations.jsonl"
@@ -153,7 +155,7 @@ def ensure_archetype_state(run_dir: str | Path, cfg) -> dict | None:
             if missing and existing["phase"] == PHASE_FRONTIER:
                 existing["locked"].extend(missing)
                 changed = True
-        existing["active"] = list(existing["all_archetypes"] if existing["phase"] == PHASE_ALL_UNLOCKED else existing["focus"])
+        existing["active"] = list(existing["all_archetypes"] if existing["phase"] in MIXED_PHASES else existing["focus"])
         if changed:
             _atomic_write_json(state_path(run_dir), existing)
         return existing
@@ -223,7 +225,7 @@ def sample_train_archetypes(state: dict | None, rng: Any) -> tuple[list[str], st
     all_arch = list(state.get("all_archetypes") or list(dict.fromkeys(retired + focus + list(state.get("locked") or []))))
     order_idx = {name: i for i, name in enumerate(all_arch)}
 
-    if phase == PHASE_ALL_UNLOCKED and len(all_arch) >= 4:
+    if phase in MIXED_PHASES and len(all_arch) >= 4:
         idxs = _sample_k(rng, len(all_arch), 4)
         picked = sorted((all_arch[i] for i in idxs), key=lambda x: order_idx.get(x, 999))
         return picked, "mix_all"
@@ -258,7 +260,7 @@ def sample_train_archetypes(state: dict | None, rng: Any) -> tuple[list[str], st
 
 def evaluation_seeds(cfg, state):
     seeds = list(cfg.eval_seeds) if cfg.eval_seeds else [f"EVAL{k:03d}" for k in range(cfg.eval_runs)]
-    if state and state["phase"] == PHASE_ALL_UNLOCKED:
+    if state and state["phase"] in MIXED_PHASES:
         combinations = math.comb(len(state["all_archetypes"]), 4)
         count = math.ceil(len(seeds) / combinations) * combinations
         # Equal numbers per combination while preserving user-specified fixed seeds.
@@ -276,12 +278,12 @@ def sample_eval_archetypes(state: dict | None, n_runs: int, version: int) -> tup
         return [[] for _ in range(n_runs)], "none"
     phase = state.get("phase", PHASE_FRONTIER)
     focus = list(state.get("focus") or state.get("active") or [])
-    if phase != PHASE_ALL_UNLOCKED:
+    if phase not in MIXED_PHASES:
         return [list(focus) for _ in range(n_runs)], PHASE_FRONTIER
 
     all_arch = list(state.get("all_archetypes") or list(dict.fromkeys(list(state.get("retired") or []) + focus)))
     if len(all_arch) < 4:
-        return [list(focus) for _ in range(n_runs)], PHASE_ALL_UNLOCKED
+        return [list(focus) for _ in range(n_runs)], phase
     combos = [list(c) for c in itertools.combinations(all_arch, 4)]
     # Each complete cycle visits every combination once. Only a completed
     # evaluation advances the persistent cursor; restarts replay the same schedule.
@@ -294,7 +296,36 @@ def sample_eval_archetypes(state: dict | None, n_runs: int, version: int) -> tup
         batch = perm[offset:offset + n_runs - len(out)]
         out.extend(batch)
         cursor += len(batch)
-    return out, PHASE_ALL_UNLOCKED
+    return out, phase
+
+
+def verified_boss_route(route):
+    """Validate the native new-run receipt, including the two distinct A10 final bosses."""
+    if not isinstance(route, list) or len(route) != 3:
+        return False
+    if not all(isinstance(act, list) and len(act) == n for act, n in zip(route, (1, 1, 2))):
+        return False
+    scheduled = [boss for act in route for boss in act]
+    return (all(isinstance(boss, str) and boss.startswith("SHADOWVERSEBYDMOD_ENCOUNTER_DOWNFALL_") for boss in scheduled)
+            and len(set(scheduled)) == 4)
+
+
+def verified_boss_run(row):
+    route = row.get("shadowverse_boss_route")
+    if not verified_boss_route(route):
+        return False
+    scheduled = [boss for act in route for boss in act]
+    fought = row.get("fought_bosses")
+    return (isinstance(fought, list) and fought == scheduled[:len(fought)]
+            and (not row["win"] or fought == scheduled))
+
+
+def snapshot_uses_bosses(snapshot):
+    if isinstance(snapshot, str):
+        if '"shadowverse_bosses"' not in snapshot:
+            return False
+        snapshot = json.loads(snapshot)
+    return bool(snapshot and snapshot.get("shadowverse_bosses"))
 
 
 def _log_rotation(run_dir, event):
@@ -331,10 +362,26 @@ def _complete_round(cfg, st, rec):
         return False
     if abs(sum(r["win"] for r in rows) / n - rec["win_rate"]) > 1e-8:
         return False
-    if phase == PHASE_ALL_UNLOCKED:
+    if phase == PHASE_SHADOWVERSE_BOSSES:
+        if (rec.get("boss_source_sha256") != st.get("standard_snapshot_sha256")
+                or not all(verified_boss_run(row) for row in rows)):
+            return False
+    if phase in MIXED_PHASES:
         return (rec.get("eval_cursor") == st.get("eval_cursor", 0)
                 and {a for r in rows for a in r["archetypes"]} == set(st["all_archetypes"]))
     return rec.get("archetypes") == st["focus"]
+
+
+def _enter_boss_course(st, rec):
+    digest = rec["snapshot_sha256"]
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("The standard mastery evaluation is missing its policy digest")
+    event = dict(event="standard_mastered", mastery_streak=st["mastery_streak"], snapshot_sha256=digest)
+    st.update(phase=PHASE_SHADOWVERSE_BOSSES, epoch=st["epoch"] + 1, eval_cursor=0, mastery_streak=0,
+              mastered=False, standard_mastered_version=rec["version"], standard_snapshot_sha256=digest)
+    st.pop("mastered_version", None)
+    st.pop("mastered_time", None)
+    return event
 
 
 def maybe_rotate_archetypes(run_dir: str | Path, cfg, eval_rec: dict) -> dict | None:
@@ -347,8 +394,13 @@ def maybe_rotate_archetypes(run_dir: str | Path, cfg, eval_rec: dict) -> dict | 
     history = st.get("history") or []
     for event in reversed(history):
         if event["version"] == version:
+            if (event["event"] == "all_unlocked_mastered" and cfg.shadowverse_boss_curriculum
+                    and st["phase"] == PHASE_ALL_UNLOCKED and st.get("mastered")):
+                # A saved first-stage completion can be resumed after installing the extended course.
+                event.update(_enter_boss_course(st, eval_rec), phase=st["phase"], epoch=st["epoch"], legacy_mastery_file=True)
+                _atomic_write_json(state_path(run_dir), st)
             _log_rotation(run_dir, event)
-            if event["event"] == "all_unlocked_mastered" and not st.get("mastered"):
+            if event["event"] in ("all_unlocked_mastered", "shadowverse_bosses_mastered") and not st.get("mastered"):
                 return None
             return event
     if (st.get("mastered") or version <= max(st.get("last_eval_version", -1), st.get("last_mix_version", -1))
@@ -381,9 +433,12 @@ def maybe_rotate_archetypes(run_dir: str | Path, cfg, eval_rec: dict) -> dict | 
         st.update(mastery_streak=st["mastery_streak"] + 1 if passed else 0,
                   last_mix_win_rate=rate, last_mix_version=version)
         if st["mastery_streak"] >= cfg.archetype_mastery_streak:
-            st.update(mastered=True, mastered_version=version, mastered_time=eval_rec["time"])
-            event = dict(event="all_unlocked_mastered", mastery_streak=st["mastery_streak"],
-                         all_archetypes=list(st["all_archetypes"]))
+            if st["phase"] == PHASE_ALL_UNLOCKED and cfg.shadowverse_boss_curriculum:
+                event = _enter_boss_course(st, eval_rec)
+            else:
+                st.update(mastered=True, mastered_version=version, mastered_time=eval_rec["time"])
+                name = "shadowverse_bosses_mastered" if st["phase"] == PHASE_SHADOWVERSE_BOSSES else "all_unlocked_mastered"
+                event = dict(event=name, mastery_streak=st["mastery_streak"], all_archetypes=list(st["all_archetypes"]))
     if event:
         event.update(time=eval_rec["time"], version=version, phase=st["phase"], epoch=st["epoch"],
                      runs=eval_rec["runs"], trigger_win_rate=rate, threshold=threshold)

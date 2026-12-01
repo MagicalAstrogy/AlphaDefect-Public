@@ -16,6 +16,7 @@ using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using shadowversebydmod.Scripts.CharBosses;
 
 
 namespace Sts2Headless;
@@ -49,6 +50,8 @@ public sealed partial class Observation
     /// <summary>格式 23：这个候选做完之后某个敌人的攻击怎么变（见 Fx23）：每段的基础伤害加 Add（力量的增减、玩家身上的感染，加法项），
     /// Weak 为这一步让它新挂上虚弱（原来没有；乘法项按虚弱倍率，含纸鹤、衰弱）。</summary>
     internal readonly record struct FoeMod(decimal Add, bool Weak, decimal Mult = 1m);
+    readonly record struct IncomingHit(Creature Foe, float Damage, int Repeats, bool Powered = true, bool Blockable = true);
+    readonly record struct WorstHit(IncomingHit Hit, AttackIntent? Intent, float Original = 0, float AllyGain = 0);
     /// <summary>格式 23：回合结束预演里每个敌人“被动打掉的确定伤害”造成的掉血（hpS），候选判断毒得死时用。</summary>
     Dictionary<Creature, float>? _sureHp;
     /// <summary>第七轮（F113）：回合结束预演里每个敌人（不带滑溜的）被动打到的确定伤害，逐段（格挡之前），前 orbN 段来自充能球；
@@ -410,16 +413,13 @@ public sealed partial class Observation
             var playable = pcs.Hand.Cards.Where(c => { try { return CanPlayM(c) && !c.EnergyCost.CostsX && !(V20 && c.HasStarCostX) && !(F113 && c is MegaCrit.Sts2.Core.Models.Cards.GodByrd); } catch { return false; } }).ToList();
             // 格式 20：星费也是约束，按（能量，星）二维背包；星 X 费同能量 X 费不计。星数封顶 40，够用
             int stars = V20 ? Math.Clamp(pcs.Stars, 0, 40) : 0;
-            var incoming = new List<(float v, int n)>(); var incomingWorst = new List<(float v, int n)>();
-            var worstBy = new List<(Creature f, (float v, int n) a)>();     // 版本 19：最坏情况的每次攻击记下是谁打的（候选打死它时去掉）
-            var incomingBy = new List<(Creature f, (float v, int n) a)>();  // 格式 22：期望情况也记下是谁打的（反伤打死攻击者）
-            var worstAtk = new List<AttackIntent>();                          // 格式 23：worstBy 每一项是哪个攻击意图（候选改了这个敌人的攻击时重算）
+            var worstBy = new List<WorstHit>();
+            var incomingBy = new List<IncomingHit>();
             var toughExp = new Dictionary<Creature, float>(); var toughWorst = new Dictionary<Creature, float>();   // 格式 22：轮到它出手时的生命 + 格挡
             // 格式 29（G04、G29）：第一遍记下每个敌人（按出手顺序）出不出手（outer：被动打不死且没有额外回合；w、e：最坏、期望口径下也没被毒死、眩晕）、
             // 死没死（deadW、deadE：被动打死或毒死）与这一招塞进手里的牌数；第二遍再加攻击意图
-            var pend29 = new List<(Creature f, bool outer, bool w, bool e, bool deadW, bool deadE)>();
+            var pend29 = new Dictionary<Creature, (bool outer, bool w, bool e, bool deadW, bool deadE)>();
             var shove29 = new Dictionary<Creature, int>();
-            var worstOrig = new List<float>(); var worstAlly = new List<float>();     // 格式 29：worstBy 每一项的原始每段伤害、算进去的队友加力量
             var actorsW = new List<(Creature f, float gain)>();                        // 格式 29（G29）：最坏口径下会出手、给队友加力量的敌人（按出手顺序）
             var foeIdx = new Dictionary<Creature, int>();
             for (int i = 0; i < foes.Count; i++) foeIdx[foes[i]] = i;
@@ -486,7 +486,7 @@ public sealed partial class Observation
                     int cost;
                     try { cost = Math.Max(0, CostAll(card)); } catch { continue; }
                     if (cost > energy) continue;
-                    float dmg = pd * hits * PlayCount(card, f);
+                    float dmg = pd * hits * ImmediateEffectPlays(card, PlayCount(card, f));
                     minPd = Math.Min(minPd, pd);
                     if (items != null)
                     {
@@ -589,16 +589,17 @@ public sealed partial class Observation
                                                                 || (f.Block > 0 && raw >= f.Block && f.HasPower<MegaCrit.Sts2.Core.Models.Powers.BurrowedPower>()));
                 bool stunW = StunBy(hpS, sure[f]), stunE = StunBy(hpP, passive[f]);
                 // 格式 29（G04、G29）：攻击意图放到第二遍再加（要先知道主要敌人是否全被被动或毒打死、前面出手的队友加了多少力量）
-                if (V29) { pend29.Add((f, sureLeft && !extraTurn, !poisonKills(hpS) && !stunW, left > 0 && !poisonKills(hpP) && !stunE, !sureLeft || poisonKills(hpS), left <= 0 || poisonKills(hpP))); continue; }
+                if (V29) { pend29.Add(f, (sureLeft && !extraTurn, !poisonKills(hpS) && !stunW, left > 0 && !poisonKills(hpP) && !stunE, !sureLeft || poisonKills(hpS), left <= 0 || poisonKills(hpP))); continue; }
                 if (sureLeft && !extraTurn && f.Monster is { } m)
                     foreach (var intent in m.NextMove.Intents)
                         if (intent is AttackIntent atk)
                         {
                             try
                             {
-                                int n = Math.Max(1, atk.Repeats); var a = ((float)AtkTotal(atk, cs.PlayerCreatures, f) / n, n);
-                                if (!poisonKills(hpS) && !stunW) { incomingWorst.Add(a); worstBy.Add((f, a)); worstAtk.Add(atk); }
-                                if (left > 0 && !poisonKills(hpP) && !stunE) { incoming.Add(a); incomingBy.Add((f, a)); }
+                                int n = Math.Max(1, atk.Repeats);
+                                var hit = new IncomingHit(f, (float)AtkTotal(atk, cs.PlayerCreatures, f) / n, n);
+                                if (!poisonKills(hpS) && !stunW) worstBy.Add(new(hit, atk));
+                                if (left > 0 && !poisonKills(hpP) && !stunE) incomingBy.Add(hit);
                             }
                             catch { }
                         }
@@ -608,29 +609,56 @@ public sealed partial class Observation
                 // 格式 29 第二遍。G04：被动打死、毒死的敌人去掉之后，场上没有活着的主要敌人（且没有能力阻止战斗结束）时，战斗在敌人出手之前就结束，
                 // 次要敌人（爪牙等，IsSecondaryEnemy）随之离场，它们的攻击不算，塞牌也不算（最坏、期望两种口径各判断一次）。
                 // G29：按出手顺序（Combat/CombatManager.cs:1509-1525），前面会出手的敌人这一招给队友加的力量（MoveGain29），加到后面敌人的每段攻击上（AtkPerHit）
-                var goneW = pend29.Where(p => p.deadW).Select(p => p.f).ToList(); var goneE = pend29.Where(p => p.deadE).Select(p => p.f).ToList();
+                var goneW = foes.Where(f => pend29[f].deadW).ToList(); var goneE = foes.Where(f => pend29[f].deadE).ToList();
                 bool endW = false, endE = false;
                 try { endW = goneW.Count > 0 && CombatEndsWithout(cs, goneW); endE = goneE.Count > 0 && CombatEndsWithout(cs, goneE); } catch { }
                 float allyW = 0, allyE = 0;
-                foreach (var (f, outer, w, e, _, _) in pend29)
+                bool bossHand = V30 && HeadlessRun.ShadowverseBossesEnabled
+                    && cs.Enemies.Any(f => f.Monster is DownfallCharacterBoss);
+                var turnOrder = bossHand ? cs.Enemies : foes;
+                foreach (var f in turnOrder)
                 {
+                    var (outer, w, e, _, _) = pend29.GetValueOrDefault(f);
                     bool sec = false;
                     try { sec = f.IsSecondaryEnemy; } catch { }
                     bool aw = outer && w && !(endW && sec), ae = outer && e && !(endE && sec);
                     if (shove29.TryGetValue(f, out int sh) && !(endW && sec)) HandShoved += sh;
-                    if (!outer || f.Monster is not { } m) continue;
+                    if (f.Monster is not { } m) continue;
+                    bool sharedHand = bossHand && m is (DownfallCharacterBoss or DownfallMysterianGrea);
+                    // Anne's native move executes the shared hand even when Grea is the caster.
+                    // A retained Anne can be dead, so determine eligibility and retaliation by the live caster.
+                    if (sharedHand && m is DownfallCharacterBoss boss && m.NextMove.Intents.Any(BossPanelReads.IsHandIntent))
+                    {
+                        var caster = BossPanelReads.CombatActor(boss);
+                        var (canAct, canWorst, canExpected, _, _) = pend29.GetValueOrDefault(caster);
+                        bool bossW = canAct && canWorst && !(endW && sec);
+                        bool bossE = canAct && canExpected && !(endE && sec);
+                        if (bossW || bossE)
+                            foreach (var action in BossPanelReads.PlannedDamage(boss, me.Creature))
+                            {
+                                var hit = new IncomingHit(caster, BossPanelReads.Damage(boss, action, me.Creature),
+                                    action.Repeats, action.Kind == BossActionKind.Attack, !action.Unblockable);
+                                if (bossW) worstBy.Add(new(hit, null));
+                                if (bossE) incomingBy.Add(hit);
+                            }
+                    }
+                    if (!outer) continue;
                     foreach (var intent in m.NextMove.Intents)
-                        if (intent is AttackIntent atk)
+                        if (intent is AttackIntent atk && !(sharedHand && BossPanelReads.IsHandIntent(intent)))
                         {
                             try
                             {
                                 int n = Math.Max(1, atk.Repeats); float orig = (float)AtkTotal(atk, cs.PlayerCreatures, f) / n;
                                 if (aw)
                                 {
-                                    var a = (allyW > 0 ? AtkPerHit(cs, me, f, atk, new FoeMod((decimal)allyW, false), orig) : orig, n);
-                                    incomingWorst.Add(a); worstBy.Add((f, a)); worstAtk.Add(atk); worstOrig.Add(orig); worstAlly.Add(allyW);
+                                    float damage = allyW > 0 ? AtkPerHit(cs, me, f, atk, new FoeMod((decimal)allyW, false), orig) : orig;
+                                    worstBy.Add(new(new IncomingHit(f, damage, n), atk, orig, allyW));
                                 }
-                                if (ae) { var a = (allyE > 0 ? AtkPerHit(cs, me, f, atk, new FoeMod((decimal)allyE, false), orig) : orig, n); incoming.Add(a); incomingBy.Add((f, a)); }
+                                if (ae)
+                                {
+                                    float damage = allyE > 0 ? AtkPerHit(cs, me, f, atk, new FoeMod((decimal)allyE, false), orig) : orig;
+                                    incomingBy.Add(new(f, damage, n));
+                                }
                             }
                             catch { }
                         }
@@ -664,7 +692,7 @@ public sealed partial class Observation
             }
             // 悔恨按回合末手牌张数失去生命，这一步让手牌少一张就少 1
             float HandAdj(float v, CardModel? hc, CandFx fx) => fx.HandDelta != 0 && hc is MegaCrit.Sts2.Core.Models.Cards.Regret ? Math.Max(0, v + fx.HandDelta) : v;
-            float Loss(List<(float v, int n)> atks, float ex = 0, float pre = 0, CardModel? gone = null, IReadOnlyCollection<Creature>? skip = null, CandFx fx = default)
+            float Loss(IEnumerable<IncomingHit> atks, float ex = 0, float pre = 0, CardModel? gone = null, IReadOnlyCollection<Creature>? skip = null, CandFx fx = default)
             {
                 float block = early + ex + FxBlock(fx), loss = 0, w = wup0, wl = 0; int buf = buffer + fx.Buffer; bool intg = intangible || fx.Intangible;
                 void Hit(float d, bool blockable)
@@ -680,7 +708,7 @@ public sealed partial class Observation
                 foreach (var (v, bl, hc) in handSeq) if ((gone == null || !ReferenceEquals(hc, gone)) && !(hc != null && fx.Gone != null && fx.Gone.Contains(hc))) Hit(HandAdj(v, hc, fx), bl);
                 block += (frost - frostPassive) * (1 + fx.BlockBoost);
                 foreach (var (v, bl, _) in lateSeq) Hit(v, bl);
-                foreach (var (v, n) in atks)
+                foreach (var (_, v, n, _, _) in atks)
                     for (int i = 0; i < n; i++)
                     {
                         // v0.113.0 修正（F113）：活着的瓦皮在格挡之前先替玩家挨这一段（CreatureCmd.Damage 的 preBlockTarget，直接掉它的生命），挨不下的溢出回到玩家
@@ -694,9 +722,9 @@ public sealed partial class Observation
             float wupExp = 0;
             if (!V29)
             {
-                res[me.Creature] = (frost, Loss(incoming), selfDmg + selfLoss, extra);
+                res[me.Creature] = (frost, Loss(incomingBy), selfDmg + selfLoss, extra);
                 wupExp = wupLast;
-                worstLoss = Loss(incomingWorst);
+                worstLoss = Loss(worstBy.Select(x => x.Hit));
             }
             // 格式 22：奥斯提替玩家挨打、荆棘与火焰屏障的反伤（见 Loss22）
             var osty = V22 && me.IsOstyAlive ? me.Osty : null;
@@ -707,7 +735,7 @@ public sealed partial class Observation
             if (thorns > 0) foreach (var f in foes) back[f] = HitDmg(cs, f, me.Creature, (decimal)thorns, MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered, null);
             float ostyHp = osty?.CurrentHp ?? 0;
             int necro = V22 ? me.Creature.GetPowerAmount<MegaCrit.Sts2.Core.Models.Powers.NecroMasteryPower>() : 0;
-            float Loss22(List<(Creature f, (float v, int n) a)> atks, Dictionary<Creature, float> tough, float ex, float ostyEx, out float ostyLoss, float handEx = 0, CardModel? gone = null, IReadOnlyCollection<Creature>? skip = null, CandFx fx = default)
+            float Loss22(IEnumerable<IncomingHit> atks, Dictionary<Creature, float> tough, float ex, float ostyEx, out float ostyLoss, float handEx = 0, CardModel? gone = null, IReadOnlyCollection<Creature>? skip = null, CandFx fx = default)
             {
                 float block = early + ex + FxBlock(fx), loss = 0, o = ostyHp + ostyEx, ol = 0, w = wup0, wl = 0; int buf = buffer + fx.Buffer; bool intg = intangible || fx.Intangible;
                 void Self(float d, bool blockable)
@@ -726,7 +754,7 @@ public sealed partial class Observation
                 var left = new Dictionary<Creature, float>(tough);
                 // 亡灵精通：奥斯提每掉 1 点血对全体可攻击的敌人造成层数点伤害（Unblockable，按“生命 + 格挡”的额度近似），打死的敌人后面的段不再打
                 void Necro(float lost) { if (necro <= 0 || lost <= 0) return; foreach (var f in left.Keys.ToList()) left[f] -= lost * necro; }
-                foreach (var (f, (v, n)) in atks)
+                foreach (var (f, v, n, _, _) in atks)
                     for (int i = 0; i < n; i++)
                     {
                         if ((thorns > 0 || necro > 0) && left.TryGetValue(f, out var tf) && tf <= 0) break;     // 攻击者已被反伤或亡灵精通打死，剩下的段不打
@@ -755,7 +783,7 @@ public sealed partial class Observation
             var paper = new Dictionary<Creature, int>();
             if (V29) foreach (var f in foes) { int pc = f.GetPowerAmount<MegaCrit.Sts2.Core.Models.Powers.PaperCutsPower>(); if (pc > 0) paper[f] = pc; }
             float l29Hand = 0, l29Foe = 0, l29Mhl = 0, l29Block = 0; int l29Clay = 0;
-            float Loss29(List<(Creature f, (float v, int n) a)> atks, Dictionary<Creature, float> tough, float ex, float ostyEx, out float ostyLoss, float handEx = 0, CardModel? gone = null, CandFx fx = default)
+            float Loss29(IEnumerable<IncomingHit> atks, Dictionary<Creature, float> tough, float ex, float ostyEx, out float ostyLoss, float handEx = 0, CardModel? gone = null, CandFx fx = default)
             {
                 float block = early + ex + FxBlock(fx), loss = 0, o = ostyHp + ostyEx, ol = 0, w = wup0, wl = 0; int buf = buffer + fx.Buffer; bool intg = intangible || fx.Intangible;
                 float rem = Math.Max(0, remLeft - fx.SelfLoss), hand = 0, foe = 0, mhl = 0; int clay = 0;
@@ -784,16 +812,19 @@ public sealed partial class Observation
                 var left = new Dictionary<Creature, float>(tough);
                 void Necro(float lost) { if (necro <= 0 || lost <= 0) return; foreach (var f in left.Keys.ToList()) left[f] -= lost * necro; }
                 if (!dead)
-                    foreach (var (f, (v, n)) in atks)
+                    foreach (var (f, v, n, powered, blockable) in atks)
                     {
                         for (int i = 0; i < n; i++)
                         {
                             if ((th > 0 || necro > 0 || reflect) && left.TryGetValue(f, out var tf) && tf <= 0) break;     // 攻击者已被反伤、倒映或亡灵精通打死
                             float d = intg ? Math.Min(v, 1) : v;
-                            if (w > 0) { float wa = Math.Min(w, d); w -= wa; wl += wa; d -= wa; }
-                            float b = Math.Min(block, d); block -= b; d -= b;
-                            if (reflect && b > 0 && left.ContainsKey(f)) left[f] -= HitDmg(cs, f, me.Creature, (decimal)b, MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered, null);
-                            if (d > 0 && o > 0) { float a = Math.Min(o, d); o -= a; ol += a; d -= a; Necro(a); }
+                            if (powered && w > 0) { float wa = Math.Min(w, d); w -= wa; wl += wa; d -= wa; }
+                            if (blockable)
+                            {
+                                float b = Math.Min(block, d); block -= b; d -= b;
+                                if (powered && reflect && b > 0 && left.ContainsKey(f)) left[f] -= HitDmg(cs, f, me.Creature, (decimal)b, MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered, null);
+                            }
+                            if (powered && d > 0 && o > 0) { float a = Math.Min(o, d); o -= a; ol += a; d -= a; Necro(a); }
                             if (d > 0)
                             {
                                 d = RodRem29(d, rod, rem, rodFirst);
@@ -803,12 +834,12 @@ public sealed partial class Observation
                                     else
                                     {
                                         loss += d; foe += d; rem -= d; clay++;
-                                        if (gambit0 || fx.Gambit) { dead = true; break; }
-                                        if (paper.TryGetValue(f, out int pc)) mhl += pc;
+                                        if (powered && (gambit0 || fx.Gambit)) { dead = true; break; }
+                                        if (powered && paper.TryGetValue(f, out int pc)) mhl += pc;
                                     }
                                 }
                             }
-                            if (th > 0 && bk.TryGetValue(f, out var bd) && left.ContainsKey(f)) left[f] -= bd;
+                            if (powered && th > 0 && bk.TryGetValue(f, out var bd) && left.ContainsKey(f)) left[f] -= bd;
                         }
                         if (dead) break;
                     }
@@ -829,14 +860,14 @@ public sealed partial class Observation
                 res[me.Creature] = (frost, Loss29(incomingBy, toughExp, 0, 0, out float ol), selfDmg + selfLoss, extra);
                 wupExp = wupLast;
                 et29 = new Et29 { HandLoss = l29Hand, FoeLoss = l29Foe, MaxHpLoss = l29Mhl, NextTurnBlock = NextTurnBlock29(me, pcs, l29Block, l29Clay) };
-                worstLoss = Loss29(worstBy, toughWorst, 0, 0, out _);
+                worstLoss = Loss29(worstBy.Select(x => x.Hit), toughWorst, 0, 0, out _);
                 if (osty != null) res[osty] = (ol, Math.Max(0, ostyHp - ol), 0, 0);
             }
             else if (V22T && (osty != null || thorns > 0))
             {
                 res[me.Creature] = (frost, Loss22(incomingBy, toughExp, 0, 0, out float ol), selfDmg + selfLoss, extra);
                 wupExp = wupLast;
-                worstLoss = Loss22(worstBy, toughWorst, 0, 0, out _);
+                worstLoss = Loss22(worstBy.Select(x => x.Hit), toughWorst, 0, 0, out _);
                 if (osty != null) res[osty] = (ol, Math.Max(0, ostyHp - ol), 0, 0);
             }
             // v0.113.0 修正（F113）：瓦皮自己的 16–17：现在结束回合预计替玩家挨多少、还剩多少生命（同奥斯提的口径）
@@ -847,61 +878,59 @@ public sealed partial class Observation
                 worstLoss = me.Creature.CurrentHp;
             }
             // 格式 23（第七轮起所有格式，F113）：去掉 skip 里的敌人，mod 里的敌人按这一步之后的力量、虚弱重算每段攻击（AtkPerHit）
-            List<(Creature f, (float v, int n) a)> Worst(IReadOnlyCollection<Creature>? skip, IReadOnlyDictionary<Creature, FoeMod>? mod)
+            IEnumerable<IncomingHit> Worst(IReadOnlyCollection<Creature>? skip, IReadOnlyDictionary<Creature, FoeMod>? mod)
             {
-                var r = new List<(Creature f, (float v, int n) a)>(worstBy.Count);
-                for (int i = 0; i < worstBy.Count; i++)
+                foreach (var (hit, intent, _, _) in worstBy)
                 {
-                    var (f, a) = worstBy[i];
-                    if (skip != null && skip.Any(s => ReferenceEquals(s, f))) continue;
-                    if (mod != null && mod.TryGetValue(f, out var m)) a = (AtkPerHit(cs, me, f, worstAtk[i], m, a.v), a.n);
-                    r.Add((f, a));
+                    if (skip != null && skip.Contains(hit.Foe)) continue;
+                    if (intent != null && mod != null && mod.TryGetValue(hit.Foe, out var m))
+                        yield return hit with { Damage = AtkPerHit(cs, me, hit.Foe, intent, m, hit.Damage) };
+                    else yield return hit;
                 }
-                return r;
             }
             // 格式 29：同 Worst，另按 skip 重算队友加的力量（G29：skip 里的加力量的敌人不出手，后面敌人的攻击少加这一份）；
             // 重算时一律从原始每段伤害（worstOrig）起，mod 的力量变化与队友加的力量相加
-            List<(Creature f, (float v, int n) a)> Worst29(IReadOnlyCollection<Creature>? skip, IReadOnlyDictionary<Creature, FoeMod>? mod)
+            IEnumerable<IncomingHit> Worst29(IReadOnlyCollection<Creature>? skip, IReadOnlyDictionary<Creature, FoeMod>? mod)
             {
-                var r = new List<(Creature f, (float v, int n) a)>(worstBy.Count);
-                for (int i = 0; i < worstBy.Count; i++)
+                foreach (var (hit, intent, original, allyGain) in worstBy)
                 {
-                    var (f, a) = worstBy[i];
-                    if (skip != null && skip.Any(s => ReferenceEquals(s, f))) continue;
+                    var f = hit.Foe;
+                    if (skip != null && skip.Contains(f)) continue;
+                    // The public hand already includes its forecast modifiers. Native
+                    // intent arithmetic cannot recompute a hypothetical Downfall hand.
+                    if (intent == null) { yield return hit; continue; }
                     float ally = 0;
                     if (actorsW.Count > 0)
                         foreach (var (g, gain) in actorsW)
-                            if (foeIdx[g] < foeIdx[f] && !(skip != null && skip.Any(s => ReferenceEquals(s, g)))) ally += gain;
+                            if (foeIdx[g] < foeIdx[f] && !(skip?.Contains(g) ?? false)) ally += gain;
                     bool hasMod = mod != null && mod.TryGetValue(f, out _);
-                    if (hasMod || ally != worstAlly[i])
+                    if (hasMod || ally != allyGain)
                     {
                         var m = hasMod ? mod![f] : new FoeMod(0, false);
-                        a = (AtkPerHit(cs, me, f, worstAtk[i], m with { Add = m.Add + (decimal)ally }, worstOrig[i]), a.n);
+                        yield return hit with { Damage = AtkPerHit(cs, me, f, intent, m with { Add = m.Add + (decimal)ally }, original) };
                     }
-                    r.Add((f, a));
+                    else yield return hit;
                 }
-                return r;
             }
             if (V29)
                 after = (ex, skip, ostyEx, handEx, mod, gone, fx) => Loss29(Worst29(skip, mod), toughWorst, ex, ostyEx, out _, handEx, gone, fx);
             else if (!V23)
             {
                 // 第七轮（F113）：格式 19、20、22 也按 Fx23 的 mod（这一步给敌人上的虚弱、减力量等）重算敌人的攻击
-                after = (ex, skip, _, handEx, mod, gone, fx) => Loss(F113 && mod != null ? Worst(skip, mod).Select(x => x.a).ToList()
-                    : skip == null ? incomingWorst : worstBy.Where(x => !skip.Any(s => ReferenceEquals(s, x.f))).Select(x => x.a).ToList(), ex, F113 ? handEx : 0, gone, skip, fx);
+                after = (ex, skip, _, handEx, mod, gone, fx) => Loss(Worst(skip, F113 ? mod : null), ex, F113 ? handEx : 0, gone, skip, fx);
                 // 格式 22：召唤（ostyEx）在奥斯提不在时就是召唤出来的生命；有奥斯提、反伤或召唤时走 Loss22
                 if (V22)
                 {
                     var old = after;
                     after = (ex, skip, ostyEx, handEx, mod22, gone, fx) => osty == null && thorns <= 0 && ostyEx <= 0 && handEx <= 0 ? old(ex, skip, mod: mod22, gone: gone, fx: fx)
-                        : Loss22(F113 && mod22 != null ? Worst(skip, mod22) : skip == null ? worstBy : worstBy.Where(x => !skip.Any(s => ReferenceEquals(s, x.f))).ToList(), toughWorst, ex, ostyEx, out _, handEx, gone, skip, fx);
+                        : Loss22(Worst(skip, F113 ? mod22 : null), toughWorst, ex, ostyEx, out _, handEx, gone, skip, fx);
                 }
             }
             else
             {
                 // 格式 23：去掉 skip 里的敌人，mod 里的敌人按这一步之后的力量、虚弱重算每段攻击（Worst，见上），再按格式 21（没有荆棘、凋萎时）或 Loss22 的口径结算
                 // 格式 28（V22 也为真）：有奥斯提或召唤（ostyEx）时同格式 22 走 Loss22 并带上召唤；格式 23–27 没有奥斯提（osty 只在 V22 取）、ostyEx 恒为 0（只有 Riders22 给），与原来相同
-                after = (ex, skip, ostyEx, handEx, mod, gone, fx) => thorns <= 0 && handEx <= 0 && osty == null && ostyEx <= 0 ? Loss(Worst(skip, mod).Select(x => x.a).ToList(), ex, gone: gone, skip: skip, fx: fx)
+                after = (ex, skip, ostyEx, handEx, mod, gone, fx) => thorns <= 0 && handEx <= 0 && osty == null && ostyEx <= 0 ? Loss(Worst(skip, mod), ex, gone: gone, skip: skip, fx: fx)
                     : Loss22(Worst(skip, mod), toughWorst, ex, ostyEx, out _, handEx, gone, skip, fx);
             }
         }
@@ -971,7 +1000,7 @@ public sealed partial class Observation
             {
                 if (!kInfo.TryGetValue(card, out var ki)) continue;
                 var (pd, _, hits) = Preview(card, f);
-                int plays = PlayCount(card, f);
+                int plays = ImmediateEffectPlays(card, PlayCount(card, f));
                 bool shoot = arrowDim && IsShoot(card);
                 // 现在没有可用的箭时射击牌的预览为 0（ShootDisabled），召回之后能射：按卡面预览值算
                 if (shoot && kRecall && pd == 0 && ShootDisabled(card))

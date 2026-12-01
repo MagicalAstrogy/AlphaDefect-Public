@@ -11,6 +11,9 @@ using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using System.Collections;
 using System.Reflection;
+using shadowversebydmod.Scripts.Cards.CardCraft.Elfin;
+using shadowversebydmod.Scripts.Components.Accelerates;
+using shadowversebydmod.Scripts.Utils;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
 using MegaCrit.Sts2.Core.Rewards;
@@ -261,6 +264,11 @@ public sealed partial class Observation
                 if (ms.TinkerTimeType != CardType.Skill) block = -1;
             }
             // 格式 22：奥斯提出手的牌（标签 OstyAttack）奥斯提不在或死了时打不出伤害（Osty.CheckMissingWithAnim 直接跳过），界面上是红的
+            if (V30 && c is FairyWisp && ImmediateEffectPlays(c, 1) == 0)
+                dmg = block = hits = 0;
+            if (V30 && c is Oberon oberon && oberon.IsAccelerated())
+                dmg = hits = 0;
+            if (V30 && c is SpringbloomFairy) block = 0;  // Generation grants block. Playing draws a card.
             if (V22 && dmg >= 0 && c.Tags.Contains(CardTag.OstyAttack) && c.Owner is { IsOstyMissing: true }) dmg = 0;
             // 格式 29（G41）：碎骨在奥斯提不在时整段跳过（BoneShards.OnPlay：Osty.CheckMissingWithAnim），没有格挡
             if (V29 && block >= 0 && c is MegaCrit.Sts2.Core.Models.Cards.BoneShards && c.Owner is { IsOstyMissing: true }) block = 0;
@@ -314,6 +322,8 @@ public sealed partial class Observation
             switch (c)
             {
                 case MegaCrit.Sts2.Core.Models.Cards.Stardust: return H(X(pcs.Stars));
+                case Oberon oberon when V30 && oberon.GetComponent<OberonGeneratedAttackComponent>()?.DealsDamageTwice == true:
+                    return H(2);
                 case MegaCrit.Sts2.Core.Models.Cards.HeavenlyDrill hd:
                     int x = X(pcs.Energy);
                     return H(x >= hd.DynamicVars.Energy.IntValue ? 2 * x : x);
@@ -327,6 +337,12 @@ public sealed partial class Observation
         catch { }
         return hits;
     }
+
+    // A replay still triggers card-play hooks after the limit on Fairy Wisp's own effects.
+    static int ImmediateEffectPlays(CardModel card, int plays) =>
+        V30 && card is FairyWisp && card.CombatState != null
+            ? Math.Clamp(2 - CombatHistoryDisplayIndex.CompletedThisTurn(card.Owner), 0, plays)
+            : plays;
 
     /// <summary>
     /// 格式 29：卡牌 7–8 的一个数值。G55：战斗中、手牌外的计算型数值（第一遍取的 Calculated*）按现在的局面算（CalculatedVar.Calculate(null)，

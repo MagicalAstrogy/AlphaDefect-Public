@@ -5,6 +5,7 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Powers;
+using shadowversebydmod.Scripts.Components.Accelerates;
 using RL = MegaCrit.Sts2.Core.Models.Relics;
 using PT = MegaCrit.Sts2.Core.Models.Potions;
 
@@ -98,6 +99,12 @@ public sealed partial class Observation
             if (DrawCards.Contains(c.GetType())) draw += Var("Cards") * plays;
             switch (c)
             {
+                case shadowversebydmod.Scripts.Cards.CardCraft.Elfin.SpringbloomFairy when V30:
+                    draw += plays;
+                    break;
+                case shadowversebydmod.Scripts.Cards.CardCraft.Elfin.Oberon oberon when V30 && oberon.IsAccelerated():
+                    gen += plays;
+                    break;
                 // ---- 格式 26 已有的（照 CardGains，分成抽牌、进手） ----
                 case DoubleEnergy:
                 {

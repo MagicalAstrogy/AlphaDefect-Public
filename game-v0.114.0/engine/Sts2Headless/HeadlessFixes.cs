@@ -5,12 +5,14 @@ using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Merchant;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Models.Potions;
 using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using shadowversebydmod.Scripts.Cards.CardCraft.Token;
 
 namespace Sts2Headless;
 
@@ -62,9 +64,13 @@ public static class HeadlessFixes
         // 来源：命令的 source 参数（从手牌选牌时卡牌、能力传自己）
         var ps = __originalMethod.GetParameters();
         int si = Array.FindIndex(ps, q => q.Name == "source");
+        // Jewel Dress-Up reopens this grid when the combined resolved cost exceeds the energy at entry.
+        int? budget = p.Prompt?.LocEntryKey == "shadowversebydmod.RunecraftSelectExhaustPile.selectionScreenPrompt"
+            && __args.OfType<PlayerChoiceContext>().FirstOrDefault()?.LastInvolvedModel is JewelDressUp jewel
+            ? jewel.Owner.PlayerCombatState?.Energy : null;
         AgentCardSelector.NextInfo = new SelectInfo(p.Prompt?.LocTable, p.Prompt?.LocEntryKey, __originalMethod.Name,
             __args.OfType<MegaCrit.Sts2.Core.Models.EnchantmentModel>().FirstOrDefault(),
-            si >= 0 && si < __args.Length ? __args[si] as MegaCrit.Sts2.Core.Models.AbstractModel : null);
+            si >= 0 && si < __args.Length ? __args[si] as MegaCrit.Sts2.Core.Models.AbstractModel : null, budget);
     }
 
     static void PotionStart(MegaCrit.Sts2.Core.Models.PotionModel __instance) => AgentCardSelector.UsingPotion = __instance;

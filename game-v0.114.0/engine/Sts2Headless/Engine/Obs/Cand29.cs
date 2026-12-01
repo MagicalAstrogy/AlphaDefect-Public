@@ -121,7 +121,7 @@ public sealed partial class Observation
             int plays = PlayCount(c, null);
             foreach (var f in hs)
             {
-                var (pd, _, hits) = Preview(c, f);
+                var (pd, hits) = CandidateDamagePreview(c, f);
                 if (pd < 0) { c4 = c5 = c6 = 0; Preview(c, null); return true; }
                 c4 = Math.Max(c4, pd); c5 = Math.Max(c5, hits); c6 += pd * hits * plays / hs.Count;
             }
@@ -178,7 +178,7 @@ public sealed partial class Observation
         return add;
     }
 
-    /// <summary>这一帧选牌界面里已经选了、还没结算的牌（选项里不在候选中的；AddChoices 开头按帧算，V29 才算）。</summary>
+    /// <summary>这一帧选牌界面里已经选了、还没结算的牌（格式 29 起）。</summary>
     List<CardModel>? _selPending;
 
     /// <summary>

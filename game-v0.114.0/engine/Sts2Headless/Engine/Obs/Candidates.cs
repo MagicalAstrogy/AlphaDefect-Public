@@ -16,6 +16,7 @@ using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using shadowversebydmod.Scripts.Cards.CardCraft.Elfin;
 
 
 namespace Sts2Headless;
@@ -23,14 +24,34 @@ namespace Sts2Headless;
 // 候选的整数与 12 个特征：出牌伤害预览、打全体与附带伤害、占卜、购买、候选级的“活过本回合”（从 Observation.cs 拆出，见 引擎模块与游戏更新适配.md）
 public sealed partial class Observation
 {
+    static (float dmg, float hits) CandidateDamagePreview(CardModel card, Creature target)
+    {
+        var (dmg, _, hits) = Preview(card, target);
+        // Cassiopeia counts the other cards in hand when played.
+        if (V30 && card is Cassiopeia)
+            hits = (float)card.DynamicVars[Cassiopeia.OtherCardsInHandVar].PreviewValue;
+        return (dmg, hits);
+    }
+
+    static List<Creature>? SingleRandomEnemyTarget(List<Creature> aliveFoes)
+    {
+        if (aliveFoes.Count == 1)
+            return IsHittableM(aliveFoes[0]) ? aliveFoes : null;
+        if (!HeadlessRun.ShadowverseBossesEnabled || !aliveFoes.Any(foe =>
+                foe.Monster is shadowversebydmod.Scripts.CharBosses.DownfallRuneMysterian
+                    or shadowversebydmod.Scripts.CharBosses.DownfallMysterianGrea))
+            return null;
+        // The mod removes the resting partner from native random attacks.
+        var eligible = aliveFoes.Where(foe => !BossPanelReads.IsInactiveMysterianBody(foe)).ToList();
+        return eligible.Count == 1 ? eligible : null;
+    }
+
     /// <summary>候选（动作类型、对象 A/B、词表 ID 与 12 个特征）；引用到尚未编码的对象时补一条“供选择”区域的记录。</summary>
     void AddChoices(Decision d, Player me, bool inCombat, bool labels)
     {
         // 版本 16（第十二份外部评审，决策记录 205）：商店里在卖会员卡、自己还没有时，购买候选另给买了会员卡之后的价格
         bool memberOffer = d.Kind == DecisionKind.Shop && !me.Relics.Any(r => r is MegaCrit.Sts2.Core.Models.Relics.MembershipCard)
             && d.Choices.Any(c => c.Kind == ActionKind.Buy && c.A is MegaCrit.Sts2.Core.Models.Relics.MembershipCard);
-        // 格式 29（G02、G45）：选牌界面里已经选了、还没结算的牌（选项里不在候选中的），凑满张数的那一下一并结算（Cand29.cs 的 SelectFx29）
-        _selPending = V29 && d.Kind == DecisionKind.CardSelect && _sel != null ? _sel.Options.Where(o => !d.Choices.Any(c => ReferenceEquals(c.A, o))).ToList() : null;
         // 候选；引用到尚未编码的对象时，补一条“供选择”区域的记录
         foreach (var ch in d.Choices)
         {
@@ -59,9 +80,9 @@ public sealed partial class Observation
             var pout = V23 && inCombat ? new Dictionary<Creature, int>() : null;
             if (ch.Kind == ActionKind.PlayCard && ch.A is CardModel pcard && ch.B is Creature tgt)
             {
-                var (pd, _, hits) = Preview(pcard, tgt);
+                var (pd, hits) = CandidateDamagePreview(pcard, tgt);
                 // 版本 15 修正：6 总伤害含重放（士兵炖汤等，游戏按 Hook.ModifyCardPlayCount 打几次）；7 按实际掉血判断（逐段过格挡与游戏的掉血修正，硬化外壳的本回合额度封顶）
-                int plays = PlayCount(pcard, tgt);
+                int plays = ImmediateEffectPlays(pcard, PlayCount(pcard, tgt));
                 if (pd >= 0)
                 {
                     c4 = pd; c5 = hits; c6 = pd * hits * plays;
@@ -81,7 +102,7 @@ public sealed partial class Observation
                 var hitList = acard.TargetType switch
                 {
                     TargetType.AllEnemies => foes.Where(c => IsHittableM(c)).ToList(),
-                    TargetType.RandomEnemy when foes.Count == 1 && IsHittableM(foes[0]) => foes,
+                    TargetType.RandomEnemy when SingleRandomEnemyTarget(foes) is { } target => target,
                     // v0.113.0 的铭记死亡标着打随机敌人，实际打当前生命最低的可攻击敌人（MementoMori.OnPlay：HittableEnemies.MinBy(CurrentHp)），目标确定
                     TargetType.RandomEnemy when acard is MegaCrit.Sts2.Core.Models.Cards.MementoMori && MementoTarget(me) is { } mt => new List<Creature> { mt },
                     _ => null,
@@ -93,7 +114,7 @@ public sealed partial class Observation
                     int plays = PlayCount(acard, null);
                     foreach (var f in hitList)
                     {
-                        var (pd, _, hits) = Preview(acard, f);
+                        var (pd, hits) = CandidateDamagePreview(acard, f);
                         if (pd < 0) break;      // 没有伤害数值（共鸣这类打全体的技能）
                         c4 = Math.Max(c4, pd); c5 = Math.Max(c5, hits); c6 += pd * hits * plays;
                         float lost = FoeHpLoss(f, acard, pd, (int)hits * plays, f.Block);

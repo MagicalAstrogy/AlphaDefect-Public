@@ -39,17 +39,17 @@ public static class Snapshot
         if (d.Kind == DecisionKind.Shop && s.CurrentRoom is MerchantRoom mr)
             return JsonSerializer.Serialize(new Dictionary<string, object> { ["shop"] = Shelf(MegaCrit.Sts2.Core.Runs.RunManager.Instance.MerchantSynchronizer.GetLocalInventory(), me) });
         if (started && s.CurrentRoom is CombatRoom room)
-            return JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            var combat = new Dictionary<string, object>
             {
-                ["combat"] = new Dictionary<string, object>
-                {
-                    ["room"] = room.RoomType.ToString(), ["encounter"] = room.Encounter.Id.Entry, ["act"] = s.CurrentActIndex, ["floor"] = s.TotalFloor,
-                    ["hp"] = me.Creature.CurrentHp, ["max_hp"] = me.Creature.MaxHp, ["deck"] = me.Deck.Cards.Count, ["relics"] = me.Relics.Count,
-                    ["potions"] = me.PotionSlots.Count(p => p != null),
-                    // 标定用（2026-10-26）：牌组里升级过的牌数
-                    ["upgrades"] = me.Deck.Cards.Count(c => c.CurrentUpgradeLevel > 0),
-                },
-            });
+                ["room"] = room.RoomType.ToString(), ["encounter"] = room.Encounter.Id.Entry, ["act"] = s.CurrentActIndex, ["floor"] = s.TotalFloor,
+                ["hp"] = me.Creature.CurrentHp, ["max_hp"] = me.Creature.MaxHp, ["deck"] = me.Deck.Cards.Count, ["relics"] = me.Relics.Count,
+                ["potions"] = me.PotionSlots.Count(p => p != null), ["upgrades"] = me.Deck.Cards.Count(c => c.CurrentUpgradeLevel > 0),
+            };
+            if (HeadlessRun.ShadowverseBossesEnabled)
+                combat["scheduled_boss"] = room.RoomType == RoomType.Boss && s.CurrentMapPoint?.PointType == MegaCrit.Sts2.Core.Map.MapPointType.Boss;
+            return JsonSerializer.Serialize(new { combat });
+        }
         return null;
     }
 
@@ -86,7 +86,15 @@ public static class Snapshot
         if (pool == null) return JsonSerializer.Serialize(sp, JsonSerializationUtility.Options);
         var node = JsonSerializer.SerializeToNode(sp, JsonSerializationUtility.Options)!.AsObject();
         node["archetype_run_data"] = JsonSerializer.SerializeToNode(pool);
+        if (HeadlessRun.ShadowverseBossesEnabled) node["shadowverse_bosses"] = true;
         return node.ToJsonString();
+    }
+
+    internal static bool UsesShadowverseBosses(string? snapshot)
+    {
+        if (snapshot == null || !snapshot.Contains("\"shadowverse_bosses\"", StringComparison.Ordinal)) return false;
+        using var doc = JsonDocument.Parse(snapshot);
+        return doc.RootElement.TryGetProperty("shadowverse_bosses", out var flag) && flag.GetBoolean();
     }
 
     internal static CardArchetypePlayerRunData? ArchetypeData(string? json)

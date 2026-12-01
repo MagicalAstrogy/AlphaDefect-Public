@@ -11,7 +11,7 @@ namespace Sts2Headless;
 /// 附魔选牌要附的附魔。选牌器接口本身不带这些，由 HeadlessFixes 在选牌命令上取。
 /// </summary>
 public sealed record SelectInfo(string? PromptTable, string? PromptKey, string Method, MegaCrit.Sts2.Core.Models.EnchantmentModel? Enchantment,
-    MegaCrit.Sts2.Core.Models.AbstractModel? Source = null);
+    MegaCrit.Sts2.Core.Models.AbstractModel? Source = null, int? EnergyBudget = null);
 
 public sealed class PendingCardChoice(IReadOnlyList<CardModel> options, int min, int max, bool cancelable, SelectInfo? info = null, CardModel? fusionSource = null)
 {

@@ -8,35 +8,155 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import os
 import struct
 import sys
+import tempfile
 import time
+import weakref
 import zlib
 from collections import OrderedDict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
-from sts2rl.weight_delta import MAX_SIZE, REQUEST, RESPONSE, pack_weights, unpack_weights
+from sts2rl.weight_delta import MAX_SIZE, REQUEST, RESPONSE, SHUFFLE_BLOCK, pack_weights, pack_zstd_blocks, unpack_weights, unpack_zstd_blocks, xor_bytes, zstd_module
+
+CHUNK = SHUFFLE_BLOCK
+
+
+class WeightFile:
+    """An unlinked, immutable payload after flush. Independent readers may use it concurrently."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.file = tempfile.TemporaryFile(dir=directory)
+        weakref.finalize(self, self.file.close)
+        self.size = 0
+
+    def __len__(self):
+        return self.size
+
+    def write(self, block):
+        self.size += self.file.write(block)
+
+    def read_at(self, offset, length):
+        block = os.pread(self.file.fileno(), length, offset)
+        if len(block) != length:
+            raise EOFError("Incomplete cached weights")
+        return block
+
+    @classmethod
+    async def receive(cls, reader, length, directory):
+        payload = cls(directory)
+        while len(payload) < length:
+            payload.write(await reader.readexactly(min(CHUNK, length - len(payload))))
+        payload.file.flush()
+        return payload
+
+    def digest(self):
+        sha = hashlib.sha256()
+        for block in weight_chunks(self):
+            sha.update(block)
+        return sha.digest()
+
+    def pack(self, base, *, codec="zlib"):
+        delta = base is not None and len(base) == len(self)
+        wire = WeightFile(self.directory)
+        if codec == "zstd":
+            for block in pack_zstd_blocks(weight_chunks(self), base.read_at if delta else None):
+                wire.write(block)
+            wire.file.flush()
+            return delta, wire
+        encoder = zlib.compressobj(level=1)
+        offset = 0
+        for block in weight_chunks(self):
+            if delta:
+                block = xor_bytes(block, base.read_at(offset, len(block)))
+            wire.write(encoder.compress(block))
+            offset += len(block)
+        wire.write(encoder.flush())
+        wire.file.flush()
+        return delta, wire
+
+    def unpack(self, size, digest, delta, base, *, codec="zlib"):
+        if delta and (base is None or len(base) != size):
+            raise ValueError("Weight delta base is missing or has a different size")
+        result = WeightFile(self.directory)
+        sha = hashlib.sha256()
+        if codec == "zstd":
+            for block in unpack_zstd_blocks(weight_chunks(self), size, base.read_at if delta else None):
+                sha.update(block)
+                result.write(block)
+            if sha.digest() != digest:
+                raise ValueError("Weight snapshot hash differs")
+            result.file.flush()
+            return result
+        if codec != "zlib":
+            raise ValueError(f"Unknown weight codec {codec}")
+        decoder = zlib.decompressobj()
+        for chunk in weight_chunks(self):
+            while True:
+                # Also bound the output of a single highly compressible chunk.
+                block = decoder.decompress(chunk, CHUNK)
+                if len(result) + len(block) > size or decoder.unused_data:
+                    raise ValueError("Invalid compressed weight file")
+                if delta:
+                    block = xor_bytes(block, base.read_at(len(result), len(block)))
+                result.write(block)
+                sha.update(block)
+                chunk = decoder.unconsumed_tail
+                if not chunk and len(block) < CHUNK:
+                    break
+        if not decoder.eof or len(result) != size or sha.digest() != digest:
+            raise ValueError("Incomplete weights or mismatched digest")
+        result.file.flush()
+        return result
+
+
+def weight_chunks(payload):
+    if isinstance(payload, WeightFile):
+        for offset in range(0, len(payload), CHUNK):
+            yield payload.read_at(offset, min(CHUNK, len(payload) - offset))
+    else:
+        view = memoryview(payload)
+        for offset in range(0, len(view), CHUNK):
+            yield view[offset:offset + CHUNK]
+
+
+def encode_weights(data, base, codec="zlib"):
+    if isinstance(data, WeightFile):
+        return data.pack(base, codec=codec)
+    return pack_weights(data, base, codec=codec)
 
 
 class CollectorRelay:
-    def __init__(self, upstream_port, token, upstream_delta_port=None):
+    def __init__(self, upstream_port, token, upstream_delta_port=None, cache_dir=None, max_weight_transfers=0,
+                 *, upstream_weight_codec="zlib"):
         self.upstream_port = upstream_port
         self.upstream_delta_port = upstream_delta_port
+        if upstream_weight_codec not in ("zlib", "zstd"):
+            raise ValueError(f"Unknown upstream weight codec {upstream_weight_codec}")
+        self.prefer_zstd = upstream_weight_codec == "zstd" and zstd_module() is not None
         self.token = token
         self.latest = (-1, b"")
         self.recent = OrderedDict()
         self.packed = {}
         self.updated = asyncio.Condition()
+        if max_weight_transfers < 0:
+            raise ValueError("max_weight_transfers must be nonnegative")
+        self.weight_slots = asyncio.Semaphore(max_weight_transfers) if max_weight_transfers else contextlib.nullcontext()
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        if self.cache_dir is not None:
+            self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     async def upstream(self, role):
-        port = self.upstream_delta_port if role == b"D" else self.upstream_port
+        port = self.upstream_delta_port if role in (b"D", b"Z") else self.upstream_port
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         writer.write(self.token + role)
         return reader, writer
 
     async def receive_weights(self, reader, writer, role, have):
-        if role == b"D":
+        if role in (b"D", b"Z"):
             base = self.recent.get(have)
             writer.write(REQUEST.pack(have, base[0] if base else bytes(32)))
             await writer.drain()
@@ -49,26 +169,33 @@ class CollectorRelay:
         if not 0 < size <= MAX_SIZE or not 0 < wire_size <= MAX_SIZE or delta not in (0, 1):
             raise ValueError("Invalid weight frame")
         started = time.monotonic()
-        data = await reader.readexactly(wire_size)
-        if role == b"D":
+        data = (await WeightFile.receive(reader, wire_size, self.cache_dir) if self.cache_dir is not None
+                else await reader.readexactly(wire_size))
+        if role in (b"D", b"Z"):
+            codec = "zstd" if role == b"Z" else "zlib"
             def reconstruct():
-                return bytes(unpack_weights(data, size, digest, delta, base[1] if base else None))
+                if isinstance(data, WeightFile):
+                    return data.unpack(size, digest, delta, base[1] if base else None, codec=codec)
+                return bytes(unpack_weights(data, size, digest, delta, base[1] if base else None, codec=codec))
             data = await asyncio.to_thread(reconstruct)
             mode = "delta" if delta else "compressed"
         else:
-            digest = await asyncio.to_thread(lambda: hashlib.sha256(data).digest())
+            digest = await asyncio.to_thread(data.digest if isinstance(data, WeightFile) else lambda: hashlib.sha256(data).digest())
             mode = "full"
         elapsed = time.monotonic() - started
-        print(f"Received v{version}, {wire_size} bytes in {elapsed:.1f}s ({mode}, raw={size})", flush=True)
+        print(f"Received v{version}, {wire_size} bytes in {elapsed:.1f}s ({mode}, raw={size}, protocol={role.decode()})", flush=True)
         return version, digest, data
 
     async def pull_weights(self):
-        role = b"D" if self.upstream_delta_port is not None else b"W"
+        retry_zstd = 0.
+        def preferred():
+            return b"Z" if self.prefer_zstd and time.monotonic() >= retry_zstd else b"D"
+        role = preferred() if self.upstream_delta_port is not None else b"W"
         while True:
             writer = None
             try:
                 reader, writer = await self.upstream(role)
-                have = self.latest[0] if role == b"D" else -1
+                have = self.latest[0] if role in (b"D", b"Z") else -1
                 while True:
                     version, digest, data = await self.receive_weights(reader, writer, role, have)
                     async with self.updated:
@@ -80,17 +207,61 @@ class CollectorRelay:
                             self.recent.popitem(last=False)
                         self.updated.notify_all()
                     have = version
-                    if role == b"W" and self.upstream_delta_port is not None:
-                        role = b"D"
+                    if self.upstream_delta_port is not None and role != preferred():
+                        role = preferred()
                         break
             except (OSError, EOFError, ValueError, zlib.error) as exc:
                 print(f"Learner weight connection closed ({type(exc).__name__})", flush=True)
                 if self.upstream_delta_port is not None:
-                    role = b"W" if role == b"D" else b"D"
+                    if role == b"Z" and isinstance(exc, (OSError, EOFError)):
+                        retry_zstd = time.monotonic() + 60
+                        role = b"D"
+                    else:
+                        role = preferred() if role == b"W" else b"W"
             finally:
                 if writer is not None:
                     writer.close()
             await asyncio.sleep(2)
+
+    async def send_weights(self, writer, role, have, base_hash, last_sent):
+        def ready():
+            if role == b"W":
+                return self.latest[0] > have
+            return self.recent and (self.latest[0] != have or self.recent[have][0] != base_hash)
+
+        while True:
+            async with self.updated:
+                await self.updated.wait_for(ready)
+            # An idle long poll consumes no transfer capacity. Choose the version when
+            # this client can actually send, including after a learner restart.
+            async with self.weight_slots:
+                if not ready():
+                    continue
+                version, data = self.latest
+                if role in (b"D", b"Z"):
+                    digest = self.recent[version][0]
+                    previous = self.recent.get(have)
+                    base = previous[1] if previous and previous[0] == base_hash else None
+                    if base is None and last_sent and last_sent[:2] == (have, base_hash):
+                        base = last_sent[2]
+                        print(f"Serving v{version} from this connection's retained v{have}", flush=True)
+                    codec = "zstd" if role == b"Z" else "zlib"
+                    cache_key = (codec, base_hash if base is not None else None)
+                    if cache_key not in self.packed:
+                        self.packed[cache_key] = asyncio.create_task(asyncio.to_thread(encode_weights, data, base, codec))
+                    delta, wire = await asyncio.shield(self.packed[cache_key])
+                    writer.write(RESPONSE.pack(version, delta, len(data), len(wire), digest))
+                    del previous, base
+                else:
+                    wire = data
+                    writer.write(struct.pack("<qQ", version, len(wire)))
+                for chunk in weight_chunks(wire):
+                    writer.write(chunk)
+                    await writer.drain()
+                # A slow client can miss the entire shared history during a download.
+                if role in (b"D", b"Z") and isinstance(data, WeightFile):
+                    return version, digest, data
+                return None
 
     async def serve(self, reader, writer):
         upstream_writer = None
@@ -100,37 +271,17 @@ class CollectorRelay:
             if not hmac.compare_digest(header[:32], self.token):
                 return
             role = header[-1:]
-            if role in (b"W", b"D"):
+            if role in (b"W", b"D", b"Z"):
+                if role == b"Z" and zstd_module() is None:
+                    return
+                last_sent = None
                 while True:
-                    if role == b"D":
+                    if role in (b"D", b"Z"):
                         have, base_hash = REQUEST.unpack(await reader.readexactly(REQUEST.size))
                     else:
                         have, = struct.unpack("<q", await reader.readexactly(8))
-                    async with self.updated:
-                        if role == b"D":
-                            await self.updated.wait_for(lambda: self.recent and
-                                (self.latest[0] != have or self.recent[have][0] != base_hash))
-                        else:
-                            await self.updated.wait_for(lambda: self.latest[0] > have)
-                        version, data = self.latest
-                    if role == b"D":
-                        digest = self.recent[version][0]
-                        previous = self.recent.get(have)
-                        base = previous[1] if previous and previous[0] == base_hash else None
-                        cache_key = base_hash if base is not None else None
-                        if cache_key not in self.packed:
-                            self.packed[cache_key] = asyncio.create_task(asyncio.to_thread(pack_weights, data, base))
-                        delta, wire = await self.packed[cache_key]
-                        writer.write(RESPONSE.pack(version, delta, len(data), len(wire), digest))
-                        del previous, base
-                    else:
-                        wire = data
-                        writer.write(struct.pack("<qQ", version, len(wire)))
-                    view = memoryview(wire)
-                    for offset in range(0, len(wire), 256 << 10):
-                        writer.write(view[offset:offset + (256 << 10)])
-                        await writer.drain()
-                    del data, wire, view
+                        base_hash = None
+                    last_sent = await self.send_weights(writer, role, have, base_hash, last_sent)
             elif role in (b"T", b"C"):
                 upstream_reader, upstream_writer = await self.upstream(role)
                 pumps = [asyncio.create_task(copy_stream(reader, upstream_writer)),
@@ -158,7 +309,8 @@ async def run(args):
     token = bytes.fromhex(args.token_file.read_text().strip())
     if len(token) != 32:
         raise ValueError("Expected a 32-byte bridge token")
-    relay = CollectorRelay(args.upstream_port, token, args.upstream_delta_port)
+    relay = CollectorRelay(args.upstream_port, token, args.upstream_delta_port, args.cache_dir, args.max_weight_transfers,
+                           upstream_weight_codec=args.upstream_weight_codec)
     async with await asyncio.start_server(relay.serve, "127.0.0.1", args.listen_port) as server:
         pull = asyncio.create_task(relay.pull_weights())
         try:
@@ -173,6 +325,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream-port", type=int, required=True)
     parser.add_argument("--upstream-delta-port", type=int, help="Loopback forward to a weight relay on the learner host")
+    parser.add_argument("--upstream-weight-codec", choices=("zlib", "zstd"), default="zlib",
+                        help="Preferred compression for the upstream delta link")
     parser.add_argument("--listen-port", type=int, required=True)
     parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--cache-dir", type=Path, help="Keep weight history and encoded transfers in temporary files on this disk")
+    parser.add_argument("--max-weight-transfers", type=int, default=0,
+                        help="Maximum concurrent weight responses on this link (0 allows all clients)")
     asyncio.run(run(parser.parse_args()))

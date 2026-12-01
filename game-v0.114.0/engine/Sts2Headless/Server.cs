@@ -224,6 +224,8 @@ public static class Server
                         int bonusHp = req.TryGetProperty("bonus_hp", out var bhp) && bhp.ValueKind == JsonValueKind.Number ? bhp.GetInt32() : 0;
                         if (bonusHp is < 0 or > 500) throw new ArgumentException($"bonus_hp 须在 0–500，收到 {bonusHp}");
                         HeadlessRun.BonusHp = bonusHp;
+                        HeadlessRun.ShadowverseBossesEnabled = req.TryGetProperty("shadowverse_bosses", out var bosses)
+                            && bosses.GetBoolean();
                         HeadlessRun.SelectedArchetypes = req.TryGetProperty("archetypes", out var archEl) && archEl.ValueKind == JsonValueKind.Array
                             ? archEl.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
                             : null;
@@ -315,6 +317,8 @@ public static class Server
                     Time("decision", sw);
                     var obs = Observation.Build(run, decision, labels);
                     if (snapshots) obs.Extra = Snapshot.Extra(decision, ref inCombat);
+                    if (op == "reset" && HeadlessRun.ShadowverseBossesEnabled)
+                        obs.Extra = ShadowverseBosses.WithRoute(obs.Extra, RunSession.State);
                     if (autoSingle) obs.Extra = obs.Extra is { Length: > 1 } ex ? $"{{\"auto_steps\":{autoSteps}," + ex[1..] : $"{{\"auto_steps\":{autoSteps}}}";
                     reply = obs.Serialize();
                     Time(decision.Kind == DecisionKind.Map ? "encode_map" : "encode", sw);

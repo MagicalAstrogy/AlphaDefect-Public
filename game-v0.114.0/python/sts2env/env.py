@@ -7,6 +7,7 @@ import selectors
 import shutil
 import struct
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -49,8 +50,18 @@ class _Process:
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env, bufsize=0)
 
     def send(self, req: dict) -> None:
-        self.p.stdin.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+        data = self.command(req)
+        sent = self.p.stdin.write(data)
+        while sent < len(data):
+            remainder = self.p.stdin.write(memoryview(data)[sent:])
+            if not remainder:
+                raise BrokenPipeError("Engine stdin did not accept the request")
+            sent += remainder
         self.p.stdin.flush()
+
+    @staticmethod
+    def command(req: dict) -> bytes:
+        return (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8")
 
     def recv(self) -> bytes:
         head = self._read(4)
@@ -72,10 +83,15 @@ class _Process:
 
     def close(self) -> None:
         try:
-            self.send({"op": "close"})
-            self.p.wait(timeout=5)
+            if self.p.poll() is None:
+                self.send({"op": "close"})
+                self.p.wait(timeout=5)
         except Exception:
             self.p.kill()
+            self.p.wait()
+        finally:
+            self.p.stdin.close()
+            self.p.stdout.close()
 
 
 class Sts2Env:
@@ -157,12 +173,16 @@ class VecEnv:
     """N 个引擎进程。请求先全部发出、再依次读取，各进程并行计算。"""
 
     def __init__(self, n: int, dll: Path = DEFAULT_DLL, labels: bool = False, log: Any = subprocess.DEVNULL,
-                 engine: str | None = None):
+                 engine: str | None = None, *, recycle_anon_mib: int = 0):
+        if recycle_anon_mib < 0 or (recycle_anon_mib and not Path("/proc/self/status").is_file()):
+            raise ValueError("A simulator memory limit requires Linux procfs and a nonnegative MiB value")
+        self._recycle_anon_kib = recycle_anon_mib * 1024
         self._args = (dll, labels, log, engine or default_engine())
         self.envs = [Sts2Env(*self._args) for _ in range(n)]
         self._pending: set[int] = set()
         self._sel: selectors.BaseSelector | None = None
         self._failed: dict[int, EngineError] = {}      # 请求发不出去（进程已退出）的，下一次 recv_ready 当作引擎报错返回
+        self._writes: dict[int, memoryview] = {}
 
     def __len__(self) -> int:
         return len(self.envs)
@@ -191,19 +211,59 @@ class VecEnv:
 
     # ---- 异步接口：各进程各自推进，谁先算完先处理谁，避免同步步进时等最慢的进程
 
+    def _selector(self) -> selectors.BaseSelector:
+        if self._sel is None:
+            self._sel = selectors.DefaultSelector()
+            for i, env in enumerate(self.envs):
+                self._sel.register(env._proc.p.stdout, selectors.EVENT_READ, i)
+        return self._sel
+
+    @staticmethod
+    def _write_available(stream, data: memoryview) -> memoryview:
+        try:
+            return data[os.write(stream.fileno(), data):]
+        except BlockingIOError:
+            return data
+
+    def _finish_write(self, i: int) -> None:
+        stream = self.envs[i]._proc.p.stdin
+        self._sel.unregister(stream)
+        del self._writes[i]
+        os.set_blocking(stream.fileno(), True)
+
+    def _send_reset(self, i: int, req: dict) -> None:
+        # A newly recycled simulator can spend several seconds starting the CLR before
+        # it reads its first snapshot. A full stdin pipe must not stall the other games.
+        proc = self.envs[i]._proc
+        data = proc.command(req)
+        stream = proc.p.stdin
+        os.set_blocking(stream.fileno(), False)
+        try:
+            remaining = self._write_available(stream, memoryview(data))
+            if remaining:
+                self._selector().register(stream, selectors.EVENT_WRITE, i)
+                self._writes[i] = remaining
+        finally:
+            if i not in self._writes:
+                os.set_blocking(stream.fileno(), True)
+
     def send(self, i: int, req: dict) -> None:
         """向第 i 个进程发请求（{"op": "step", "action": a} 或 reset 请求），不等待结果。"""
         if req.get("op") == "reset":
+            if self._recycle_anon_kib and self._sel is not None and i not in self._pending:
+                self._recycle_before_reset(i)
             req = dict(req, labels=self.envs[i].labels)
         try:
-            self.envs[i]._proc.send(req)
+            if i in self._writes:
+                raise RuntimeError("A request is still being written to this simulator")
+            if os.name == "posix" and req.get("op") == "reset":
+                self._send_reset(i, req)
+            else:
+                self.envs[i]._proc.send(req)
         except OSError as e:
             # 引擎进程在两次请求之间退出了（被外面结束等）：写管道报 BrokenPipeError。原来异常一路抛出、整轮评测作废；
             # 现在换一个新进程，这一局在下一次 recv_ready 里按引擎报错返回（调用方结束这一局、照常开下一局）
-            if self._sel is not None:
-                self._respawn(i)
-            else:
-                self.envs[i] = Sts2Env(*self._args)
+            self._respawn(i)
             self._failed[i] = EngineError(f"引擎进程已退出，请求发不出去（{type(e).__name__}）")
         self._pending.add(i)
 
@@ -222,33 +282,94 @@ class VecEnv:
                 self._pending.discard(i)
             if out:
                 return out
-        if self._sel is None:
-            self._sel = selectors.DefaultSelector()
-            for i, e in enumerate(self.envs):
-                self._sel.register(e._proc.p.stdout, selectors.EVENT_READ, i)
-        out = []
-        for key, _ in self._sel.select(timeout):
-            i = key.data
-            if i in self._pending:
+        selector = self._selector()
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        while True:
+            out = []
+            events = selector.select(timeout)
+            handled_write = False
+            for key, mask in events:
+                i = key.data
+                if i not in self._pending:
+                    continue
+                proc = self.envs[i]._proc
+                if mask & selectors.EVENT_WRITE:
+                    if key.fileobj is not proc.p.stdin or i not in self._writes:
+                        continue
+                    handled_write = True
+                    try:
+                        remaining = self._write_available(key.fileobj, self._writes[i])
+                    except OSError as exc:
+                        self._respawn(i)
+                        self._pending.discard(i)
+                        out.append((i, EngineError(f"Engine input failed: {exc}")))
+                    else:
+                        if remaining:
+                            self._writes[i] = remaining
+                        else:
+                            self._finish_write(i)
+                    continue
+                if key.fileobj is not proc.p.stdout:
+                    continue
                 self._pending.discard(i)
                 try:
-                    out.append((i, parse(self.envs[i]._proc.recv())))
+                    out.append((i, parse(proc.recv())))
                 except EngineError as e:
-                    if self.envs[i]._proc.p.poll() is not None:
+                    if i in self._writes or proc.p.poll() is not None:
                         self._respawn(i)
                     out.append((i, e))
-        return out
+            if out or not handled_write or timeout == 0:
+                return out
+            if deadline is not None:
+                timeout = max(0.0, deadline - time.monotonic())
+                if not timeout:
+                    return out
 
-    def _respawn(self, i: int) -> None:
-        self._sel.unregister(self.envs[i]._proc.p.stdout)
-        self.envs[i] = Sts2Env(*self._args)
-        self._sel.register(self.envs[i]._proc.p.stdout, selectors.EVENT_READ, i)
+    def _recycle_before_reset(self, i: int) -> None:
+        old = self.envs[i]
+        pid = old._proc.p.pid
+        try:
+            with open(f"/proc/{pid}/status") as status:
+                used = next((int(line.split()[1]) for line in status if line.startswith("RssAnon:")), 0)
+        except FileNotFoundError:
+            return
+        if used < self._recycle_anon_kib:
+            return
+        self._respawn(i, graceful=True)
+        print(f"Simulator {pid} replaced by {self.envs[i]._proc.p.pid} at episode reset, anonymous memory {used // 1024} MiB", flush=True)
+
+    def _respawn(self, i: int, *, graceful: bool = False) -> None:
+        old = self.envs[i]
+        new = Sts2Env(*self._args)
+        try:
+            if self._sel is not None:
+                self._sel.register(new._proc.p.stdout, selectors.EVENT_READ, i)
+                try:
+                    if i in self._writes:
+                        self._finish_write(i)
+                    self._sel.unregister(old._proc.p.stdout)
+                except BaseException:
+                    self._sel.unregister(new._proc.p.stdout)
+                    raise
+        except BaseException:
+            new.close()
+            raise
+        self.envs[i] = new
+        if not graceful:
+            old._proc.p.kill()
+        old.close()
 
     @property
     def pending(self) -> set[int]:
         return self._pending
 
     def close(self) -> None:
+        for i in tuple(self._writes):
+            # The child may still be starting with a partially delivered request.
+            process = self.envs[i]._proc.p
+            process.kill()
+            process.wait()
+            self._finish_write(i)
         if self._sel is not None:
             self._sel.close()
         for e in self.envs:

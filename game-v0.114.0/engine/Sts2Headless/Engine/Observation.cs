@@ -16,6 +16,8 @@ using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using shadowversebydmod.Scripts.Cards.CardInterface;
+using shadowversebydmod.Scripts.Orbs.Amulets;
 
 namespace Sts2Headless;
 
@@ -100,7 +102,7 @@ public sealed partial class Observation
         int fmt = FormatOverride ?? FormatFor(me.Character);
         V20 = fmt >= 20; V21 = fmt >= 21; V22 = fmt == 22 || fmt >= 28;
         V23 = fmt >= 23; V24 = fmt >= 24; V25 = fmt >= 25; V26 = fmt >= 26; V27 = fmt >= 27;
-        V29 = fmt >= 29;
+        V29 = fmt >= 29; V30 = fmt >= FormatShadowverse;
         F113 = fmt >= 25 || (fmt != 24 && !NoFix113);
         bool inCombat = CombatManager.Instance.IsInProgress && me.PlayerCombatState != null;
         _bridgePool =!inCombat && d.Kind == DecisionKind.Event ? BridgePool(me) : null;
@@ -149,12 +151,14 @@ public sealed partial class Observation
         }
 
         _sel = run.Selecting;       // 格式 29：选牌候选用（V29Common.cs）
+        _selPending = V29 && d.Kind == DecisionKind.CardSelect && _sel != null
+            ? run.SelectedIndices.Select(i => _sel.Options[i]).ToList() : null;
         AddChoices(d, me, inCombat, labels);
         if (!run.CombatOnly) EncounterPool(s);
         if (Privileged && FutureContent && !run.CombatOnly && !inCombat && d.Kind is not (DecisionKind.Combat or DecisionKind.GameOver or DecisionKind.Stuck)) EmitFuture(s);
         if (Privileged && Oracle && !run.CombatOnly && !inCombat && d.Kind is not (DecisionKind.Combat or DecisionKind.GameOver or DecisionKind.Stuck)) EmitOracle(s, me);     // 预知记录（决策记录 280）
         FillHeader(run, d, s, me, inCombat, fmt);
-        V20 = V21 = V22 = V23 = V24 = V25 = V26 = V27 = V29 = F113 = false;
+        V20 = V21 = V22 = V23 = V24 = V25 = V26 = V27 = V29 = V30 = F113 = false;
         _sel = null;
     }
 
@@ -242,7 +246,14 @@ public sealed partial class Observation
             var orb = pcs.OrbQueue.Orbs[i];
             Begin(); _f[0] = i; _f[1] = (float)orb.PassiveVal; _f[2] = (float)orb.EvokeVal;
             _f[3] = PassiveTriggers(cs, orb);      // 版本 15：回合结束时被动结算几次（镀金缆线让最前面的球多一次）
-            Emit(orb, TokenKind.Orb, Vocab.Id(orb), Zone.Ally, playerTok, 0);
+            int sourceId = 0;
+            if (V30 && orb is AmuletOrbModel amulet && (amulet.DisplaySourceCard ?? amulet.SourceCard) is { } shown)
+            {
+                sourceId = Vocab.Id(shown);
+                _f[4] = shown.CurrentUpgradeLevel;
+                _f[5] = shown is ShadowverseCard { IsSuperEvolved: true } ? 1 : 0;
+            }
+            Emit(orb, TokenKind.Orb, Vocab.Id(orb), Zone.Ally, playerTok, sourceId);
         }
         foreach (var c in pcs.Hand.Cards) AddCard(c, Zone.Hand, inHand: true);
         var draw = pcs.DrawPile.Cards;

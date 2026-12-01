@@ -232,6 +232,7 @@ public static class GodotShim
     public static readonly Dictionary<string, int> Errors = new();
     /// <summary>累计错误条数与最近一条（RunSession 据此把出错的对局按卡住结束：TaskHelper.RunSafely 等只记日志、不抛出）。</summary>
     public static int ErrorTotal;
+    internal static int ConsecutiveSameError { get; private set; }
     public static string LastError = "";
     /// <summary>最近一条错误的全文（含调用栈），卡住时写进引擎日志留现场（LastError 只是归类用的前 120 字）。</summary>
     public static string LastErrorFull = "";
@@ -253,6 +254,7 @@ public static class GodotShim
         if (at != null) key += " " + at;
         Errors[key] = Errors.GetValueOrDefault(key) + 1;
         if (BenignPrefixes.Any(p => text.TrimStart().StartsWith(p))) { BenignTotal++; return false; }
+        ConsecutiveSameError = key == LastError ? ConsecutiveSameError + 1 : 1;
         ErrorTotal++; LastError = key; LastErrorFull = text;
         return false;
     }

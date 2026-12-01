@@ -30,7 +30,7 @@ import torch  # noqa: E402
 
 from sts2env import VecEnv  # noqa: E402
 from sts2env.env import EngineError  # noqa: E402
-from sts2env.protocol import TokenKind  # noqa: E402
+from sts2env.protocol import TokenKind, enemy_hp  # noqa: E402
 from sts2rl.actor import MODE_COMBAT  # noqa: E402
 from sts2rl.features import Ragged, collate_ragged  # noqa: E402
 from sts2rl.model import ModelConfig, PolicyValueNet, load_state  # noqa: E402
@@ -53,12 +53,6 @@ def outcome(o, t: "Task | None" = None) -> dict:
     if t is not None and t.emax:
         r["enemy_left"] = round(min(1.0, t.ehp / t.emax), 4)
     return r
-
-
-def enemy_hp(o) -> tuple[float, float]:
-    """观测里敌人的剩余生命与最大生命合计（战斗结束那一帧没有敌人记录，所以推演时每步记下）。"""
-    k = np.flatnonzero((o.tok_ints[:, 0] == TokenKind.CREATURE) & (o.tok_feats[:, 5] == 0) & (o.tok_feats[:, 3] > 0))
-    return float(o.tok_feats[k, 0].sum()), float(o.tok_feats[k, 1].sum())
 
 
 SCORE = "win"

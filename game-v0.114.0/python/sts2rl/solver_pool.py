@@ -18,12 +18,13 @@ from pathlib import Path
 
 import numpy as np
 
-from .archetypes import matching_snapshots, snapshot_archetypes
+from .archetypes import matching_snapshots, snapshot_archetypes, snapshot_uses_bosses
 
 
 class SolverPool:
     def __init__(self, cfg, rank: int):
         self.cfg, self.rank = cfg, rank
+        self.shadowverse_bosses = False
         self.dir = Path(cfg.run_dir) / "solver"
         self.pending = self.dir / "pending"
         self.pending.mkdir(parents=True, exist_ok=True)
@@ -60,6 +61,8 @@ class SolverPool:
                                     "max_hp": combat.get("max_hp")},
                "spec": {"character": self.cfg.character, "ascension": 10, "seed": f"V{sid}", "act": act, "encounter": combat["encounter"],
                         "player_snapshot": snap}}
+        if snapshot_uses_bosses(snap):
+            rec["spec"]["shadowverse_bosses"] = True
         recorded = snapshot_archetypes(snap)
         if recorded:
             rec["spec"]["archetypes"] = recorded
@@ -92,7 +95,7 @@ class SolverPool:
                 recorded = snapshot_archetypes(spec.get("player_snapshot"), spec.get("archetypes"))
                 if recorded:
                     spec["archetypes"] = recorded
-                item = {"id": r["id"], "spec": spec, "archetypes": recorded, "end_hp": r.get("end_hp"), "attempts": 0, "wins": 0}
+                item = {"id": r["id"], "spec": spec, "shadowverse_bosses": snapshot_uses_bosses(spec.get("player_snapshot")), "archetypes": recorded, "end_hp": r.get("end_hp"), "attempts": 0, "wins": 0}
                 pool = self.items[r["act"]]
                 if len(pool) == pool.maxlen:
                     self.by_id.pop(pool[0]["id"], None)
@@ -103,7 +106,7 @@ class SolverPool:
         """按权重抽一个能赢的局面：模型还没赢过的为 1，赢过 k 次的为 1/(1+2k)；没有则返回 None。"""
         if act > 2 or not self.items[act]:
             return None
-        pool = matching_snapshots(self.items[act], archetypes)
+        pool = [x for x in matching_snapshots(self.items[act], archetypes) if bool(x.get("shadowverse_bosses")) == self.shadowverse_bosses]
         if not pool:
             return None
         w = np.array([1.0 if x["wins"] == 0 else 1.0 / (1 + 2 * x["wins"]) for x in pool])

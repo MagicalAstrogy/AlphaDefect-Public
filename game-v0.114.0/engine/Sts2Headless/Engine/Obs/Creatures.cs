@@ -16,6 +16,8 @@ using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using shadowversebydmod.Scripts.CharBosses;
+using shadowversebydmod.Scripts.Powers;
 
 
 namespace Sts2Headless;
@@ -46,9 +48,29 @@ public sealed partial class Observation
         bool ally = c.IsPlayer || c.Side == RunSession.State.Players[0].Creature.Side;
         if (V29) Creature29(c, cs, ally, reviving);        // 格式 29：生物 22–29（Creatures29.cs）
         int tok = Emit(c, TokenKind.Creature, id, ally ? Zone.Ally : Zone.Enemy, -1, slot);
+        if (V30 && HeadlessRun.ShadowverseBossesEnabled && c.IsAlive)
+        {
+            var boss = c.Monster switch
+            {
+                shadowversebydmod.Scripts.CharBosses.DownfallCharacterBoss leader => leader,
+                shadowversebydmod.Scripts.CharBosses.DownfallMysterianGrea partner => BossPanelReads.MysterianLeader(partner),
+                _ => null
+            };
+            if (boss?.State.Initialized == true && ReferenceEquals(BossPanelReads.DisplayOwner(boss), c))
+                AddShadowverseBoss(boss, tok, cs.PlayerCreatures.First());
+        }
         int pwRank = 0;
         foreach (var pw in c.Powers)
         {
+            // These hidden ledgers store save fingerprints in Amount. Keep the native
+            // powers and their ordering, but omit their checksums from the Downfall panel.
+            if (V30 && HeadlessRun.ShadowverseBossesEnabled && pw is
+                (OwnerTurnQuotaPower or PlayedCardSnapshotPower or ArmedPlayHistoryPower or
+                 OctriceDiscoveryLedgerPower or LimitedLineageLedgerPower or ReanimateProgressPower))
+            {
+                pwRank++;
+                continue;
+            }
             Begin(); _f[0] = pw.Amount; _f[1] = pw.Type == PowerType.Debuff ? 1 : 0;
             try { _f[2] = pw.DisplayAmount; } catch { _f[2] = pw.Amount; }     // 版本 11：界面上显示的数（凋萎存在的倒数、懒惰已出牌数等，13 种能力与层数不同）
             // 版本 15：能力自己的前两个数值（悬浮提示里的数，同一种能力的不同实例可以不同：坚韧之环每回合给几点格挡、层数只是剩几回合）
@@ -68,6 +90,13 @@ public sealed partial class Observation
             else if (V20 && pw is MegaCrit.Sts2.Core.Models.Powers.BackAttackLeftPower or MegaCrit.Sts2.Core.Models.Powers.BackAttackRightPower
                      && RunSession.State.Players[0].Creature.GetPower<MegaCrit.Sts2.Core.Models.Powers.SurroundedPower>() is { } sur)
                 _f[8] = Behind(sur.Facing, c) ? 1 : 0;
+            if (V30 && HeadlessRun.ShadowverseBossesEnabled)
+            {
+                // Power features 23–26 encode the white Chapter icon and the three visible gift crests.
+                // Previously these power-specific model inputs were always zero.
+                if (pw is DownfallChapterFacingPower facing) _y[1] = facing.FacingWhite ? 1 : 0;
+                else if (pw is DownfallPortalGiftPower { GiftKind: >= 0 and < 3 } gift) _y[2 + gift.GiftKind] = 1;
+            }
             // 格式 21：中毒 12 下一个敌方回合开始时毒实际让它掉多少血（见 PoisonNext），13 毒不毒得死（12 ≥ 当前生命）。敌方回合开始先结算毒，毒得死的敌人不会出手
             if (V21 && pw is MegaCrit.Sts2.Core.Models.Powers.PoisonPower pois)
             {

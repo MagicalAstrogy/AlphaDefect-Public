@@ -162,7 +162,7 @@ public sealed partial class Observation
             List<Creature>? hitList = tgt != null ? new List<Creature> { tgt } : card.TargetType switch
             {
                 TargetType.AllEnemies => foes.Where(c => IsHittableM(c)).ToList(),
-                TargetType.RandomEnemy when foes.Count == 1 && IsHittableM(foes[0]) => foes,
+                TargetType.RandomEnemy when SingleRandomEnemyTarget(foes) is { } target => target,
                 TargetType.RandomEnemy when card is MC.MementoMori && MementoTarget(me) is { } mt => new List<Creature> { mt },
                 _ => null,
             };
@@ -170,7 +170,7 @@ public sealed partial class Observation
             var per = new Dictionary<Creature, (float pd, int hits)>();
             foreach (var f in hitList ?? new List<Creature>())
             {
-                var (pd, _, hits) = Preview(card, f);
+                var (pd, hits) = CandidateDamagePreview(card, f);
                 if (pd < 0) { per.Clear(); break; }
                 per[f] = (pd, (int)hits);
             }
