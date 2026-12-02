@@ -43,6 +43,7 @@ public static class Server
 {
     public static void Run()
     {
+        var frameBuffers = new Observation.FrameBuffers();
         var stdin = Console.OpenStandardInput();
         var stdout = Console.OpenStandardOutput();
         var reader = new StreamReader(stdin, System.Text.Encoding.UTF8);
@@ -315,7 +316,7 @@ public static class Server
                         Detail("stuck-detail", new() { ["context"] = decision.Context, ["error"] = Clip(GodotShim.LastErrorFull, 6000) });
                     }
                     Time("decision", sw);
-                    var obs = Observation.Build(run, decision, labels);
+                    var obs = Observation.Build(run, decision, labels, frameBuffers);
                     if (snapshots) obs.Extra = Snapshot.Extra(decision, ref inCombat);
                     if (op == "reset" && HeadlessRun.ShadowverseBossesEnabled)
                         obs.Extra = ShadowverseBosses.WithRoute(obs.Extra, RunSession.State);

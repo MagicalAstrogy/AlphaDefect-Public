@@ -57,6 +57,7 @@ class TrainConfig:
     envs_per_actor: int = 6         # 每个采集进程管理的引擎进程数
     actor_device: str = "cpu"       # 采集进程的推理设备：cpu 或 cuda
     local_cpu_actors: int = 0       # 本机末尾多少个采集进程使用 CPU 推理
+    cuda_actor_mode: str = "indexed"  # Forestcraft CUDA sampler: eager, indexed, graph (encoder), or full_graph
     local_cpu_actor_threads: int = 2
     learner_device: str = "cpu"     # 学习进程的设备
     actor_threads: int = 1          # 采集进程的 torch 线程数（CPU 推理时）
@@ -131,6 +132,7 @@ class TrainConfig:
     # learner_compile 再对 PPO 小批循环里的前向套 torch.compile（dynamic=True，进程启动后第一遍多约 30 秒编译）。
     # 3090 上用 B 导出的真实数据离线测：两项合起来每遍快约 1.5–1.7 倍。默认关，与原实现完全一样
     learner_fast: bool = False
+    learner_fuse_token_sums: bool = False  # Fuse the ordered token feature additions on the packed CUDA learner.
     learner_compile: bool = False
     learner_high_priority_stream: bool = False
     learner_cuda_allocator_mib: int = 0  # PPO 进程的 PyTorch 显存分配上限。0 使用设备默认值。
@@ -558,6 +560,7 @@ class TrainConfig:
     # 策略损失里非战斗决策的权重（优势与战斗步分开标准化）。2.0 → 1.0（第 9,400 版回退后起）：
     # 局外决策有了自己的策略头和价值头，不再需要靠加权抢梯度；加权放大了噪声大的局外优势，是跑偏的嫌疑之一
     macro_pi_coef: float = 1.0
+    downfall_act3_pi_coef: float = 1.0  # 整局 Downfall 第三幕的 PPO 策略损失权重
     # 牌组打分：网络的一个输出头，从局面视图（牌组、遗物、药水、血量）预测打这一幕 Boss 的成绩，
     # 标签来自真实快照的 Boss 练习：打赢为 1，打输为 phi_dmg_weight × 打掉的 Boss 血量比例。
     # 整局里同一幕内相邻两个非战斗决策之间打分的变化 × deck_shaping 记为奖励，记在前一个决策上（抓了好牌、删了坏牌、休息回血都直接得分）

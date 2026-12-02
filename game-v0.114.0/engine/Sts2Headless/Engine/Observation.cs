@@ -55,11 +55,28 @@ public sealed partial class Observation
     public const int TokInts = 5, TokFeats = 20, TokPriv = 2, CandInts = 5, CandFeats = 12, HeaderInts = 34;
 
     public readonly int[] Header = new int[HeaderInts];
-    // 初始容量按第三幕 Boss 战的一帧（约 70 条记录、7 个候选）留够，免得逐次扩容（提速；容量不影响内容）
-    public readonly List<int> TI = new(128 * TokInts);
-    public readonly List<float> TF = new(128 * TokFeats27), TP = new(128 * TokPriv);
-    public readonly List<int> CI = new(16 * CandInts);
-    public readonly List<float> CF = new(16 * 14);
+    // The pipe server serializes each observation before constructing the next.
+    // It can retain numeric capacity across requests without retaining game objects.
+    internal sealed class FrameBuffers
+    {
+        internal readonly List<int> TokenInts = new(128 * TokInts);
+        internal readonly List<float> TokenFeatures = new(128 * TokFeats29);
+        internal readonly List<float> TokenPrivileged = new(128 * TokPriv);
+        internal readonly List<int> CandidateInts = new(16 * CandInts);
+        internal readonly List<float> CandidateFeatures = new(16 * CandFeats29);
+    }
+
+    public readonly List<int> TI, CI;
+    public readonly List<float> TF, TP, CF;
+    public Observation() : this(new FrameBuffers()) { }
+
+    private Observation(FrameBuffers buffers)
+    {
+        TI = buffers.TokenInts; TF = buffers.TokenFeatures; TP = buffers.TokenPrivileged;
+        CI = buffers.CandidateInts; CF = buffers.CandidateFeatures;
+        TI.Clear(); TF.Clear(); TP.Clear(); CI.Clear(); CF.Clear();
+    }
+
     public readonly List<string> Labels = new();
     /// <summary>附加信息（JSON 文本，见 Snapshot.Extra）：有就在文字之后再写一段 int32 字节数 + 内容，没有就不写，旧的读取端照常工作。</summary>
     public string? Extra;
@@ -78,8 +95,11 @@ public sealed partial class Observation
     readonly float[] _cy = new float[CandFeats29 - CandFeats26];
 
     public static Observation Build(RunSession run, Decision d, bool labels)
+        => Build(run, d, labels, new FrameBuffers());
+
+    internal static Observation Build(RunSession run, Decision d, bool labels, FrameBuffers buffers)
     {
-        var o = new Observation();
+        var o = new Observation(buffers);
         o.Encode(run, d, labels);
         return o;
     }

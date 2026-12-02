@@ -35,8 +35,7 @@ public sealed partial class Observation
         {
             var cs = me.Creature.CombatState!;
             var pcs = me.PlayerCombatState!;
-            var foes = cs.Creatures.Where(c => !c.IsPlayer && c.Side != me.Creature.Side && c.IsAlive).ToList();
-            var hittable = foes.Where(c => Hittable(cs).Contains(c)).ToList();
+            var (foes, hittable) = PreviewFoes(cs, me);
             var card = ch.A as CardModel;
             var pot = ch.A as PotionModel;
             var tgt = ch.B as Creature;

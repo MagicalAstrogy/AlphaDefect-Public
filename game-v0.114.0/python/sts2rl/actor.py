@@ -689,6 +689,14 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
         if version < 0:
             time.sleep(0.2)
     net.to(device)
+    cuda_inference = None
+    if device.type == "cuda" and is_forestcraft(cfg.character):
+        if cfg.cuda_actor_mode not in ("eager", "indexed", "graph", "full_graph"):
+            raise ValueError(f"Unknown CUDA actor mode: {cfg.cuda_actor_mode}")
+        if cfg.cuda_actor_mode != "eager":
+            from .cuda_actor import CudaActorInference
+            cuda_inference = CudaActorInference(net, device, graphs=cfg.cuda_actor_mode == "graph",
+                                                full_graphs=cfg.cuda_actor_mode == "full_graph")
     tpu_inference = TpuActorInference(net, device) if cfg.actor_device == "tpu" else None
     if tpu_inference:
         tpu_inference.weights_loaded()
@@ -1076,14 +1084,25 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     for i in range(n):
         start(i)
     last_check = last_labels = time.time()
+    prefetched = []
+    next_input = None
     try:
         while not stop_event.is_set():
+            prepared = None
+            if prefetched:
+                for i, o in prefetched:
+                    reply(i, o)
+                if (next_input is not None and list(ready_obs) == [i for i, _ in prefetched]
+                        and all(ready_obs[i] is o for i, o in prefetched) and not cv_ready and shaping <= 0):
+                    prepared = next_input
+                prefetched = []
+                next_input = None
             # Send a full TPU batch back to its engines while other games are still advancing.
             limit = tpu_inference.rows if tpu_inference else None
-            if limit is None or len(ready_obs) < limit:
+            if prepared is None and (limit is None or len(ready_obs) < limit):
                 for i, o in env.recv_ready(timeout=0.0 if ready_obs else 0.5):
                     reply(i, o)
-            if ready_obs and env.pending:
+            if prepared is None and ready_obs and env.pending:
                 deadline = time.time() + cfg.infer_wait_ms / 1000
                 while env.pending and (limit is None or len(ready_obs) < limit) and time.time() < deadline:
                     for i, o in env.recv_ready(timeout=max(0.0, deadline - time.time())):
@@ -1099,16 +1118,21 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 # 运气校正的推演帧（config.luck_cv）拼在局面视图之后，同一遍前向得到它们的价值
                 cvo = [b for e in cv_ready for b in e[2]]
                 cvm = np.array([e[0].mode for e in cv_ready for _ in e[2]], dtype=modes.dtype)
-                ragged = Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm]))
+                if prepared is None:
+                    ragged = Ragged.from_obs(obs + views + cvo, np.concatenate([modes, np.full(len(views), MODE_RUN), cvm]))
                 with torch.no_grad():
-                    if tpu_inference:
+                    if cuda_inference is not None:
+                        if prepared is None:
+                            prepared = cuda_inference.prepare(ragged)
+                        logits, values, z = cuda_inference.forward(prepared)
+                    elif tpu_inference:
                         logits, values, z = tpu_inference.forward(ragged)
                     else:
                         batch = collate_ragged(ragged, group_small_cpu_batches=group_small_cpu_batches).to(device)
                         logits, values, z = net.forward_phi(batch)
                     values_cv = values[len(ids) + len(views):].float().cpu().numpy() if cvo else None
                     logits, values = logits[:len(ids)], values[:len(ids)]
-                    dist = torch.distributions.Categorical(logits=logits)
+                    dist = torch.distributions.Categorical(logits=logits, validate_args=False if cuda_inference else None)
                     acts = dist.sample()
                     if cfg.combat_greedy:       # 只训局外（决策记录 267）：整局里的战斗取概率最大的动作，局外照常采样
                         gm = torch.tensor([trajs[i].mode == MODE_RUN and not is_macro(o) for i, o in zip(ids, obs)], device=logits.device)
@@ -1117,7 +1141,27 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                         gm = torch.tensor([trajs[i].mode == MODE_RUN and is_macro(o) for i, o in zip(ids, obs)], device=logits.device)
                         acts = torch.where(gm, logits.argmax(-1), acts)
                     logp = dist.log_prob(acts)
-                acts, logp, values = acts.cpu().numpy(), logp.cpu().numpy(), values.cpu().numpy()
+                lsm = None
+                if cuda_inference is None:
+                    acts, logp, values = acts.cpu().numpy(), logp.cpu().numpy(), values.cpu().numpy()
+                else:
+                    need_macro = explore and not cfg.macro_greedy and (cfg.explore_until is None or version < cfg.explore_until)
+                    need_combat = cexp and (cfg.combat_explore_until is None or version < cfg.combat_explore_until)
+                    need_distribution = any(mode == MODE_RUN and ((need_macro and is_macro(o)) or
+                                            (need_combat and o.in_combat)) for mode, o in zip(modes, obs))
+                    with torch.no_grad():
+                        output = cuda_inference.readback(acts, logp, values, logits, return_distribution=need_distribution)
+                    # Decode ready pipes while the action batch is in flight. Apply replies on the
+                    # next turn so resets, exploration and trajectory accounting remain ordered.
+                    if env.pending:
+                        prefetched = env.recv_ready(timeout=0.0)
+                        if (len(prefetched) >= max(2, (n + 1) // 2) and shaping <= 0 and not cfg.luck_cv
+                                and all(not isinstance(o, EngineError) and not o.done and not o.stuck and o.num_actions
+                                        for _, o in prefetched)):
+                            frames = [o for _, o in prefetched]
+                            frame_modes = np.array([trajs[i].mode for i, _ in prefetched])
+                            next_input = cuda_inference.prepare(Ragged.from_obs(frames, frame_modes))
+                    acts, logp, values, lsm = cuda_inference.results(output)
                 if cvo:
                     j = 0
                     for t_, step, bobs in cv_ready:
@@ -1127,7 +1171,6 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                     cv_ready.clear()
                 forced = np.zeros(len(ids), bool); logp_mu = logp.copy()
                 anc_step = ancient_rows(obs, modes, vocab)  # 统计识别独立于强制探索开关
-                lsm = None
                 if explore and not cfg.macro_greedy and (cfg.explore_until is None or version < cfg.explore_until):
                     for k, i in enumerate(ids):
                         if trajs[i].mode != MODE_RUN or not is_macro(obs[k]) or (spec := explore_spec(obs[k], vocab, explore, temper)) is None:
@@ -1372,6 +1415,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 if v != version:
                     version = v; _cur_version[0] = v
                     net.to(device)
+                    if cuda_inference is not None:
+                        cuda_inference.weights_loaded()
                     if tpu_inference:
                         tpu_inference.weights_loaded()
                     if co is not None:

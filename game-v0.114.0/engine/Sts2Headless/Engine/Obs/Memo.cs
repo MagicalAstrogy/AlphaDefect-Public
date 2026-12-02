@@ -54,6 +54,7 @@ public sealed partial class Observation
         public readonly Dictionary<(object, object?), (object targets, int v)> AtkSingle = new(RefPair.Instance), AtkTotal = new(RefPair.Instance);
         public object? HittableOf, MelodyOf;
         public Player? HandSizeOf;
+        public (ICombatState State, Player Player, List<Creature> Living, List<Creature> Hittable)? Foes;
         public int HandSize;
         public readonly bool?[] Melody = new bool?[3];
         public IReadOnlyList<Creature>? HittableEnemies;
@@ -65,7 +66,7 @@ public sealed partial class Observation
             HookListeners.Clear();
             Preview.Clear(); Plays.Clear(); Keywords.Clear(); CanPlay.Clear(); Cost.Clear(); StarCost.Clear(); Hittable.Clear(); AtkSingle.Clear(); AtkTotal.Clear();
             HittableOf = null; HittableEnemies = null; Off = 0;
-            HandSizeOf = null;
+            Foes = null; HandSizeOf = null;
             MelodyOf = null; Melody[0] = Melody[1] = Melody[2] = null;
         }
     }
@@ -177,6 +178,17 @@ public sealed partial class Observation
         var v = cs.HittableEnemies;
         m.HittableOf = cs; m.HittableEnemies = v;
         return v;
+    }
+
+    static (List<Creature> Living, List<Creature> Hittable) PreviewFoes(ICombatState cs, Player me)
+    {
+        var memo = Memo;
+        if (memo?.Foes is { } cached && ReferenceEquals(cached.State, cs) && ReferenceEquals(cached.Player, me))
+            return (cached.Living, cached.Hittable);
+        var living = cs.Creatures.Where(c => !c.IsPlayer && c.Side != me.Creature.Side && c.IsAlive).ToList();
+        var hittable = living.Where(c => Hittable(cs).Contains(c)).ToList();
+        if (memo != null) memo.Foes = (cs, me, living, hittable);
+        return (living, hittable);
     }
 
     /// <summary>怪物攻击意图的单次伤害（AttackIntent.GetSingleDamage：过一遍 Hook.ModifyDamage）。回合结束预演、生物记录、招式预告第 0 步对同一意图各问一遍。

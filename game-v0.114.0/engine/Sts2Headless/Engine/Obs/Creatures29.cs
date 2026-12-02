@@ -270,13 +270,16 @@ public sealed partial class Observation
     }
 
     /// <summary>格式 29：按计划输出招式记录（同 AddMoves：第 0 步，之后逐步输出、确定的一步临时追加进出招记录，随机分支那一步输出各候选后停）。</summary>
+    [ThreadStatic] static EncodeMemo? _moveHistoryMemo;
+
     void AddMoves29(MonsterModel m, Creature c, int tok, IEnumerable<Creature> targets, Plan29 plan)
     {
         var sm = m.MoveStateMachine!;
         EmitMove(m, c, tok, targets, plan.Steps[0][0].s, 0, 1f, false);
         var log = sm.StateLog;
         int added = 0;
-        MemoPause();
+        var frameMemo = Memo;
+        EncodeMemo? projected = null;
         try
         {
             for (int k = 1; k < plan.Steps.Count; k++)
@@ -289,10 +292,28 @@ public sealed partial class Observation
                 }
                 EmitMove(m, c, tok, targets, outs[0].s, k, 1f, outs[0].cond);
                 log.Add(outs[0].s); added++;
+                if (frameMemo != null && k + 1 < plan.Steps.Count)
+                {
+                    // Queries now see a different monster history. Only reuse answers
+                    // within this step; the live frame's memo stays isolated.
+                    FrozenEpoch++;
+                    projected = _moveHistoryMemo ??= new EncodeMemo();
+                    projected.Clear();
+                    _memo = projected;
+                }
             }
         }
         catch { }
-        finally { log.RemoveRange(log.Count - added, added); MemoResume(); }
+        finally
+        {
+            log.RemoveRange(log.Count - added, added);
+            if (projected != null)
+            {
+                FrozenEpoch++;
+                projected.Clear();
+                _memo = frameMemo;
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 推演（G05、G26）

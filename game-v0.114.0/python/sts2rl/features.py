@@ -223,17 +223,21 @@ class Ragged:
 
     def select(self, idx: np.ndarray) -> "Ragged":
         """取第 idx 步（任意顺序），返回新的拼接形式。"""
-        def take(arr, off):
-            lens = off[idx + 1] - off[idx]
-            starts = np.repeat(off[idx], lens)
-            within = np.arange(lens.sum()) - np.repeat(np.cumsum(lens) - lens, lens)
-            return arr[starts + within], np.concatenate([[0], np.cumsum(lens)])
-        ti, to = take(self.tok_ints, self.tok_off)
-        tf, _ = take(self.tok_feats, self.tok_off)
-        tp, _ = take(self.tok_priv, self.tok_off)
-        ci, co = take(self.cand_ints, self.cand_off)
-        cf, _ = take(self.cand_feats, self.cand_off)
-        return Ragged(self.header[idx], ti, tf, tp, to, ci, cf, co, self.modes()[idx])
+        def gather_indices(off):
+            starts = off[idx]
+            lengths = off[idx + 1] - starts
+            new_off = np.empty(len(lengths) + 1, dtype=np.int64)
+            new_off[0] = 0
+            np.cumsum(lengths, out=new_off[1:])
+            rows = np.repeat(starts - new_off[:-1], lengths)
+            rows += np.arange(new_off[-1])
+            return rows, new_off
+
+        tokens, tok_off = gather_indices(self.tok_off)
+        candidates, cand_off = gather_indices(self.cand_off)
+        return Ragged(self.header[idx], self.tok_ints[tokens], self.tok_feats[tokens],
+                      self.tok_priv[tokens], tok_off, self.cand_ints[candidates],
+                      self.cand_feats[candidates], cand_off, self.modes()[idx])
 
 
 CORE_BUCKETS = (12, 24, 48)     # 注意力分组的核心数上界；最后一组不设上界

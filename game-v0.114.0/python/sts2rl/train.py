@@ -38,7 +38,7 @@ from .downfall import (ACT_OF, FOCUS_KIND, RUN_KIND, RUN_TRAIN_SEED_PREFIX, data
                        native_run_result, native_run_route, run_assessment_cases, training_roots)
 from .features import Ragged, collate_ragged
 from .catalog import Catalog
-from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, checkpoint_content_names, load_state, packed_meta, use_tf32, zero_new_vocab
+from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, checkpoint_content_names, load_state, packed_candidate_meta, packed_meta, use_tf32, zero_new_vocab
 from .content import CATALOG_VERSION, remap_columns
 from .muon import Muon, select as muon_select
 from .search_kl import kl_loss as search_kl_loss
@@ -723,6 +723,8 @@ def minibatches(data: Ragged, perm: np.ndarray, size: int, device, timing: dict 
                 d = dict(bt.__dict__)
                 if packed:
                     d.update(packed_meta(bt.core_idx, bt.core_mask))
+                    if cuda:
+                        d.update(packed_candidate_meta(bt, d))
                     for prefix, mask in (("step", bt.macro), ("cand", bt.macro[bt.cand_step])):
                         d[prefix + "_combat_rows"] = np.flatnonzero(~mask)
                         d[prefix + "_macro_rows"] = np.flatnonzero(mask)
@@ -889,6 +891,8 @@ def main(argv=None):
         print(f"PPO CUDA stream priority {learner_stream.priority}", flush=True)
     net = PolicyValueNet(cfg.model).to(device)
     net.fast = cfg.learner_fast and device.type == "cuda"
+    if net.fast and cfg.learner_fuse_token_sums and not cfg.learner_compile:
+        net.fuse_token_sums()
     # PPO 小批循环里的前向（learner_compile 时编译；参数与 net 共用，存检查点、牌组打分仍走 net）
     # forward_all 多给分类价值头、辅助头的输出（决策记录 261）
     compiled_forward = InductorForward(net.forward_all) if cfg.learner_compile and device.type == "cuda" else None
@@ -1469,6 +1473,8 @@ def main(argv=None):
                 if grp.any():
                     adv_n[grp] = (adv[grp] - adv[grp].mean()) / (adv[grp].std() + 1e-8)
             w_pi = np.where(legacy, 0.0, np.where(macro, 0.0 if cfg.combat_only_pi else cfg.macro_pi_coef, 0.0 if cfg.macro_only_pi else 1.0)).astype(np.float32)   # 旧办法：强制探索的步不进策略梯度
+            if whole_run and cfg.downfall_act3_pi_coef != 1.0:
+                w_pi[data.header[:, 6] == 2] *= cfg.downfall_act3_pi_coef
             w_pi[det] = 0.0
             det_used = int(det[use].sum())
             N = len(use)

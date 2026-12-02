@@ -142,6 +142,10 @@ def setup():
  save(w/"ready.json",dict(boot=host["boot"],python=str(py),parity_weight_sha=sha(w/"parity-weight.pt"),native=read(w/"installed.json")["native"],time=time.time()))
 def verify_lesson(spec, runtime, original, proposed):
  fields={"run_start_probs","boss_act_probs","boss_chain_share","second_boss_share"}
+ if "reward_overrides" in spec:
+  rewards=spec["reward_overrides"]
+  assert set(rewards)=={"run_hp_shaping","combat_dmg_coef"} and all(proposed[k]==v for k,v in rewards.items())
+  original=dict(original,**rewards)
  reference=proposed
  if "training_bank_sha256" in spec:
   bank=spec["bank_member"]

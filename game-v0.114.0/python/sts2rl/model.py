@@ -125,7 +125,47 @@ def packed_meta(core_idx: np.ndarray, core_mask: np.ndarray) -> dict:
             "pk_seg": np.repeat(np.arange(B, dtype=np.int64), L), "pk_T": int(offsets[-1]), "pk_max": int(L.max(initial=N_POOLS))}
 
 
+def packed_candidate_meta(batch, packed: dict) -> dict:
+    """Map candidate references to just the contextual and raw embeddings they actually read."""
+    refs = np.concatenate((batch.cand_a, batch.cand_b))
+    valid = refs >= 0
+    unique, inverse = np.unique(refs[valid], return_inverse=True)
+    token_count = len(batch.tok_ints)
+    core = unique < token_count
+    # collate_ragged lists core tokens in increasing order within each successive game.
+    core_pos = np.searchsorted(packed["pk_core_tok"], unique[core])
+    slots = np.full(refs.shape, len(unique), dtype=np.int64)  # last row holds none_ref
+    slots[valid] = inverse
+    return {"pk_ref_core": packed["pk_dest_core"][core_pos],
+            "pk_ref_raw": unique[~core] - token_count, "pk_ref_slots": slots}
+
+
+def _sum_token_terms(first, *terms):
+    # Keep the evaluation order. Autocast can produce BF16 projections and FP32 embeddings.
+    for term in terms:
+        first = first + term
+    return first
+
+
+def _sum_token_projections(first, *terms):
+    for term in terms:
+        first = first + term.to(first.dtype)
+    return first
+
+
 class PolicyValueNet(nn.Module):
+    _sum_terms = staticmethod(_sum_token_terms)
+    _sum_projections = staticmethod(_sum_token_projections)
+
+    def fuse_token_sums(self):
+        """Fuse only the bandwidth-bound additions. Linear layers keep their normal autocast kernels."""
+        if torch.version.cuda is not None:
+            from functools import partial
+            from .cuda_token_sum import ordered_sum
+
+            self._sum_terms = partial(ordered_sum, _sum_token_terms)
+            self._sum_projections = partial(ordered_sum, _sum_token_projections)
+
     def __init__(self, cfg: ModelConfig):
         super().__init__()
         self.cfg = cfg
@@ -354,9 +394,10 @@ class PolicyValueNet(nn.Module):
         tf, tf_new = _split_v11(tf, kind)
         content = b["actor_content"] if "actor_content" in b else self._content()
         # 按 ID 取行用 F.embedding：反向时按 ID 排序累加，不像下标取值那样在打击、防御这类高频 ID 上抢原子加（显卡上学习曾因此慢了六成）
-        e = (self.id_emb(ids.clamp(0, vs - 1)) + self.aux_emb(aux.clamp(0, vs - 1)) + self.kind_emb(kind.clamp(0, self.cfg.n_kinds - 1))
-             + self.zone_emb(zone.clamp(0, self.cfg.n_zones - 1)) + self.feat(tf[:, :16]) + self._feat_tail(tf, kind)
-             + (F.embedding(ids.clamp(0, vs - 1), content) + F.embedding(aux.clamp(0, vs - 1), content)).to(tf.dtype))     # [S, d]
+        e = self._sum_terms(self.id_emb(ids.clamp(0, vs - 1)), self.aux_emb(aux.clamp(0, vs - 1)),
+                            self.kind_emb(kind.clamp(0, self.cfg.n_kinds - 1)), self.zone_emb(zone.clamp(0, self.cfg.n_zones - 1)),
+                            self.feat(tf[:, :16]), self._feat_tail(tf, kind),
+                            (F.embedding(ids.clamp(0, vs - 1), content) + F.embedding(aux.clamp(0, vs - 1), content)).to(tf.dtype))
         # 版本 11 的新特征走单独的清零映射；战斗计数记录（类型 15）只用它和类型嵌入（升级时那一行清零），上线时输出与版本 10 相同
         v11 = self.feat_v11(tf_new).to(e.dtype)
         e = torch.where((kind == COMBAT_STAT)[:, None], v11 + self.kind_emb(kind.clamp(0, self.cfg.n_kinds - 1)).to(e.dtype), e + v11)
@@ -364,23 +405,27 @@ class PolicyValueNet(nn.Module):
             ext = kind >= self.cfg.n_kinds
             e = torch.where(ext[:, None], e - self.kind_emb(kind.clamp(0, self.cfg.n_kinds - 1)).to(e.dtype)
                             + self.kind_x((kind - self.cfg.n_kinds).clamp(0, 3)).to(e.dtype), e)
-        e = e + self.feat_v13(tf13).to(e.dtype) + self.feat_v14(tf14).to(e.dtype) + self.feat_v15(tf15).to(e.dtype)
+        components = [e, self.feat_v13(tf13), self.feat_v14(tf14), self.feat_v15(tf15)]
         if self.cfg.obs_v16:
-            e = e + self.feat_v16(tf16[:, 12:15]).to(e.dtype)
+            components.append(self.feat_v16(tf16[:, 12:15]))
+        e = self._sum_projections(*components)
+        if self.cfg.obs_v16:
             if b.get("gain_tok") is not None and b["gain_tok"].numel():
                 e = e.index_add(0, b["gain_tok"], (self.aux_emb(b["gain_id"].clamp(0, vs - 1)) * self.gain_gate).to(e.dtype))
+        components = [e]
         if self.cfg.obs_v17:
-            e = e + self.pw_order(tf17[:, 7:8]).to(e.dtype)
+            components.append(self.pw_order(tf17[:, 7:8]))
         if self.cfg.obs_v18:
-            e = e + self.map_v18(tf18[:, 16:19]).to(e.dtype)
+            components.append(self.map_v18(tf18[:, 16:19]))
         if self.cfg.obs_v19:
-            e = e + self.feat_v19(torch.cat([tf19[:, 8:12], tf19[:, 16:20]], -1)).to(e.dtype)
+            components.append(self.feat_v19(torch.cat([tf19[:, 8:12], tf19[:, 16:20]], -1)))
         if self.cfg.obs_v27 and tf27.shape[1] == 2:
-            e = e + self.feat_v27(tf27).to(e.dtype)
+            components.append(self.feat_v27(tf27))
         if self.cfg.obs_v29 and b["tok_feats"].shape[1] >= 22 + V29_TF:     # 格式 29：记录新列 22–29 按记录类型放进各自的一块
             tf29 = b["tok_feats"][:, 22:22 + V29_TF]
             kb = F.one_hot(kind.clamp(0, V29_KINDS - 1), V29_KINDS).to(tf29.dtype) * (kind < V29_KINDS).to(tf29.dtype)[:, None]
-            e = e + self.feat_v29((kb[:, :, None] * tf29[:, None, :]).reshape(tf29.shape[0], -1)).to(e.dtype)
+            components.append(self.feat_v29((kb[:, :, None] * tf29[:, None, :]).reshape(tf29.shape[0], -1)))
+        e = self._sum_projections(*components)
         gb = b["glob_boss"].clamp(0, vs - 1)
         gl = b["glob_last"].clamp(0, vs - 1)
         e = e.index_add(0, b["glob_tok"], (self.boss_emb(gb).sum(1) + self.boss2_emb(gb[:, 1]) + self.hist_lin(b["glob_hist"])
@@ -437,13 +482,18 @@ class PolicyValueNet(nn.Module):
         # 地图决策有八十多个核心记录，只占样本的 3%，却会把整批的填充张量撑大好几倍（实测学习慢一倍多）
         no_pad = torch.zeros(B, N_POOLS, dtype=torch.bool, device=e.device)
         g = e.new_zeros(B, d); pos, val = [], []
-        for idx, kg in b["groups"]:
+        for group, (idx, kg) in enumerate(b["groups"]):
             ci, cm = b["core_idx"][idx, :kg], b["core_mask"][idx, :kg]
             x = torch.cat([e[ci], pools[idx]], 1)
             pad = torch.cat([~cm, no_pad[idx]], 1)
-            h = self.norm(self.encoder(x, src_key_padding_mask=pad))
+            encoder = b.get("actor_encoder")
+            h = encoder(x, pad) if encoder is not None else self.norm(self.encoder(x, src_key_padding_mask=pad))
             valid = (~pad).to(h.dtype)[..., None]
-            if b.get("padded_actor"):
+            if "actor_core_positions" in b:
+                destinations, sources = b["actor_core_positions"][group]
+                pos.append(destinations)
+                val.append(h.flatten(0, 1).index_select(0, sources))
+            elif b.get("padded_actor"):
                 # In a static actor batch all masked positions point to a scratch token.
                 pos.append(ci.reshape(-1))
                 val.append((h[:, :kg] * valid[:, :kg]).reshape(-1, d))
@@ -495,7 +545,10 @@ class PolicyValueNet(nn.Module):
             x = x + layer.linear2(F.relu(layer.linear1(layer.norm2(x))))
         x = self.norm(x)
         g = x.new_zeros(B, d).index_add_(0, seg, x) / L[:, None].to(x.dtype)
-        ctx = x.new_zeros(e.shape[0], d).index_copy(0, core_tok, torch.index_select(x, 0, dest_core))
+        if "pk_ref_slots" in b:
+            ctx = x
+        else:
+            ctx = x.new_zeros(e.shape[0], d).index_copy(0, core_tok, torch.index_select(x, 0, dest_core))
         g = g + self.dec_emb(b["decision"].clamp(0, self.cfg.n_decisions - 1)) + self.mode_emb(b["mode"].clamp(0, self.cfg.n_modes - 1))
         return e, ctx, g
 
@@ -565,7 +618,7 @@ class PolicyValueNet(nn.Module):
         zc = torch.cat([ha, hb, act, self._take(g, b["cand_step"])], -1)
         cmac = b["macro"][b["cand_step"]]
         score = _split(self.cand_mlp, self.cand_mlp_m, zc, cmac,
-                       combat_rows=b.get("cand_combat_rows"), macro_rows=b.get("cand_macro_rows"))
+                       combat_rows=b.get("cand_combat_rows"), macro_rows=b.get("cand_macro_rows"), dense=b.get("dense_actor_heads", False))
         fh = None
         if self.cfg.future_head:    # 未来读数头：读数 detach 后经 fh_res 加到战斗候选的打分上（局外候选不加）
             fh = self.fh_pred(zc.detach() if self.cfg.fh_detach else zc)
@@ -596,11 +649,11 @@ class PolicyValueNet(nn.Module):
             priv = priv + self.orc_out(pooled).to(priv.dtype)
         x = torch.cat([g, priv], -1)
         combat_rows, macro_rows = b.get("step_combat_rows"), b.get("step_macro_rows")
-        value = _split(self.value_mlp, self.value_mlp_m, x, b["macro"], combat_rows=combat_rows, macro_rows=macro_rows)
+        value = _split(self.value_mlp, self.value_mlp_m, x, b["macro"], combat_rows=combat_rows, macro_rows=macro_rows, dense=b.get("dense_actor_heads", False))
         extra = {}
         if self.cfg.value_hl:
             z = _split(self.value_hl, self.value_hl_m, x.detach() if self.cfg.hl_detach else x,
-                       b["macro"], self.cfg.hl_bins, combat_rows=combat_rows, macro_rows=macro_rows)
+                       b["macro"], self.cfg.hl_bins, combat_rows=combat_rows, macro_rows=macro_rows, dense=b.get("dense_actor_heads", False))
             v_hl = z.float().softmax(-1) @ self.hl_centers
             extra["v_scalar"], extra["hl_logits"] = value, z
             value = value + self.hl_beta.to(value.dtype) * (v_hl.to(value.dtype) - value)     # hl_beta 为 0 时与数值头逐位相同
@@ -677,6 +730,10 @@ class PolicyValueNet(nn.Module):
     def _candidate_refs(self, b, e, ctx):
         # Creature references point into ctx after powers and moves are aggregated.
         # Directed minion actions have the acting creature in A and the target in B.
+        if "pk_ref_slots" in b and self.fast and e.is_cuda:
+            table = torch.cat((ctx.index_select(0, b["pk_ref_core"]).to(e.dtype),
+                               e.index_select(0, b["pk_ref_raw"]), self.none_ref[None].to(e.dtype)), 0)
+            return table.index_select(0, b["pk_ref_slots"]).chunk(2, dim=0)
         table = torch.cat([ctx.to(e.dtype), e], 0)
         def gather(idx):
             return torch.where((idx >= 0)[:, None], self._take(table, idx.clamp(min=0)), self.none_ref)
@@ -807,9 +864,9 @@ def _split_v13(tf: torch.Tensor, kind: torch.Tensor) -> tuple[torch.Tensor, torc
 
 
 def _split(f_combat: nn.Module, f_macro: nn.Module, x: torch.Tensor, macro: torch.Tensor, k: int = 0,
-           *, combat_rows: torch.Tensor | None = None, macro_rows: torch.Tensor | None = None) -> torch.Tensor:
+           *, combat_rows: torch.Tensor | None = None, macro_rows: torch.Tensor | None = None, dense: bool = False) -> torch.Tensor:
     """按行分给两个头：macro 为真的行用局外决策的头，其余用战斗的头。k 为 0 时头输出一个数（返回 [B]），否则输出 k 个（返回 [B, k]）。"""
-    if x.device.type == "xla":
+    if dense or x.device.type == "xla":
         result = torch.where(macro[:, None], f_macro(x), f_combat(x))
         return result if k else result.squeeze(-1)
     if combat_rows is None or macro_rows is None:

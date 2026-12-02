@@ -169,15 +169,14 @@ public sealed class HeapWalker
     /// </summary>
     internal void Run()
     {
-        while (true)
+        do
         {
             Walk();
-            bool more = false;
             foreach (var (t, p) in _weak)
                 foreach (var (k, v) in p.Pairs!(t))
-                    if (_seen.Contains(k) && v != null && !_seen.Contains(v)) { Push(v); more = true; }
-            if (!more) break;
-        }
+                    if (_seen.Contains(k)) Push(v);
+            // Leaf values never enter the queue. Only newly reachable objects need another walk.
+        } while (_todo.Count != 0);
     }
 
     void Walk()

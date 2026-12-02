@@ -29,11 +29,11 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def notebook(session, source, timeout):
+def notebook_once(session, source, timeout):
     cli = shutil.which("colab") or str(Path.home() / ".local/bin/colab")
     env = dict(os.environ, COLAB_CLI_ASSIGN_RETRIES="0")
     with tempfile.NamedTemporaryFile(mode="w", suffix=".py") as cell:
-        cell.write(source)
+        cell.write(f"exec(compile({source!r}, '<forestcraft-g4-init>', 'exec'), {{'__name__': '__main__'}})")
         cell.flush()
         command = [cli, "--auth=adc", "exec", "-s", session, "--timeout", str(timeout), "--file", cell.name]
         output = subprocess.run(command, env=env, text=True, capture_output=True, timeout=timeout + 55)
@@ -42,6 +42,18 @@ def notebook(session, source, timeout):
         lines = (output.stdout + "\n" + output.stderr).splitlines()
         raise RuntimeError("Colab returned no completed check. " + "\n".join(lines[-4:])[-900:])
     return json.loads(records[0])
+
+
+def notebook(session, source, timeout):
+    for attempt in range(3):
+        try:
+            return notebook_once(session, source, timeout)
+        except (subprocess.TimeoutExpired, RuntimeError) as error:
+            transient = isinstance(error, subprocess.TimeoutExpired) or any(message in str(error).lower()
+                for message in ("websocket", "socket is already closed", "timed out", "connection reset", "502", "503"))
+            if not transient or attempt == 2:
+                raise
+            time.sleep(3 * (attempt + 1))
 
 
 def restore_if_needed():
@@ -56,6 +68,8 @@ def restore_if_needed():
     owner = read(placement.OWNER)
     old_name = owner["learner_session"]
     old_role = owner["colab"][old_name]
+    if any(path.is_file() for path in loss.MIGRATIONS) and old_name not in sessions:
+        raise RuntimeError("A G4 migration is already in progress")
     manual = OPS / "g4-init-cold-restore.json"
     if loss.PENDING.exists():
         if not sessions:
@@ -67,7 +81,9 @@ def restore_if_needed():
         if placement.owned(active, "learner", old_role):
             return
     if not manual.exists() and sessions == placement.provider.INVENTORY_LABELS:
-        pair.begin(interim.g4.inputs())
+        start, release = incumbent()
+        newest = loss.newest_source(start, release)
+        pair.begin(interim.g4.ordinary_inputs(Path(newest["directory"])))
         return
     if sessions != {placement.G4: "G4"}:
         raise RuntimeError("Waiting for the campaign controller to register the replacement learner")
@@ -97,7 +113,8 @@ def restore_if_needed():
 
     saved = recovery["source"]
     source = interim.g4.ordinary_inputs(Path(saved["directory"]))
-    if source[0]["checkpoint_sha256"] != saved["checkpoint"]:
+    if (source[0]["checkpoint_sha256"] != saved["checkpoint"] or
+            interim.g4.sha(Path(saved["directory"]) / "restore-kit/index.json") != saved["index_sha"]):
         raise RuntimeError("The ordinary recovery checkpoint changed")
     print(f"Restoring checkpoint v{saved['version']} at {saved['steps']} steps", flush=True)
     receipt = interim.begin(source, pin=pinned, loss=recovery)
@@ -130,16 +147,20 @@ def main():
         pin, _ = incumbent()
         if role["role"] != "learner" or (role["release"], role["boot"]) != (pin["release"], pin["boot"]):
             raise RuntimeError("The local learner registration is changing")
+        from g4_runtime import register_alias
+        alias_stage = register_alias(OPS.parent, CACHE / pin["stage"])
         parameters = (pin["boot"], owner["tag"], pin["release"])
         source = GUEST.read_text() + f"""
 base = Path('/content/sv_rl')
-status = read(base / 'runs/forestcraft/status.json')
 result = configure(base, *{parameters!r})
+status = read(base / 'runs/forestcraft/status.json')
 result['start_version'] = status['version']
 result['pid'] = status['pid']
 print({MARK!r} + json.dumps(result))
 """
         result = notebook(name, source, 185)
+        if result["dotnet_alias"] != f"throughput5000/{alias_stage}/release/dotnet":
+            raise RuntimeError("The guest launcher differs from the migration index")
         if result["pid"] != pin["pid"]:
             raise RuntimeError("The learner PID changed before verification")
         print(json.dumps(result), flush=True)
@@ -152,7 +173,7 @@ print({MARK!r} + json.dumps(result))
     while time.monotonic() < end:
         proof = notebook(name, code, 45)
         if proof["healthy"]:
-            if args.require_compile and proof["ppo_forward_backend"] != "inductor":
+            if (args.require_compile or proof["learner_compile_requested"]) and proof["ppo_forward_backend"] != "inductor":
                 raise SystemExit("Local simulation is healthy. The live PPO forward backend is "
                                  + proof["ppo_forward_backend"])
             print(json.dumps(proof), flush=True)

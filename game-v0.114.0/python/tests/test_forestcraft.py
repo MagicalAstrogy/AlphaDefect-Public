@@ -162,6 +162,99 @@ def test_padded_actor_preserves_legal_actions_values_and_shaping(engine, monkeyp
                 torch.testing.assert_close(actual[:count], expected, atol=1e-5, rtol=1e-5)
 
 
+def test_cuda_actor_indices_preserve_policy_outputs(engine):
+    import torch
+    from sts2rl.cuda_actor import indexed_inputs
+    from sts2rl.model import ModelConfig, PolicyValueNet
+
+    combat = engine.reset_combat(fixture_spec(["FOREST_DEFENSE"] * 8))
+    event = engine.reset_run(FORESTCRAFT_ID, 0, "CUDA-INDICES", archetypes=FOCUS)
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        torch.manual_seed(30)
+        net = PolicyValueNet(ModelConfig(d=64, heads=4, layers=2, n_zones=19, value_hl=True)).eval()
+        for frames in ([combat], [event], [event, combat, event]):
+            batch = collate_ragged(Ragged.from_obs(frames, np.ones(len(frames), np.int64)))
+            raw = batch.to("cpu")
+            expected = net.forward_phi(raw)
+            indices = indexed_inputs(batch)
+            raw.update({k: torch.from_numpy(v) for k, v in indices.items() if k.endswith("_rows")})
+            raw["actor_core_positions"] = [
+                (torch.from_numpy(indices[f"dest_{i}"]), torch.from_numpy(indices[f"src_{i}"]))
+                for i in range(len(batch.groups))]
+            for actual, ref in zip(net.forward_phi(raw), expected):
+                torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+
+
+def test_cuda_actor_graph_refresh_and_prefetch(engine):
+    import torch
+    from sts2rl.cuda_actor import CudaActorInference
+    from sts2rl.model import ModelConfig, PolicyValueNet
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA graph capture")
+    device = torch.device("cuda")
+    combat = engine.reset_combat(fixture_spec(["FOREST_DEFENSE"] * 8))
+    event = engine.reset_run(FORESTCRAFT_ID, 0, "CUDA-PREFETCH", archetypes=FOCUS)
+    batches = [Ragged.from_obs(frames, np.ones(2, np.int64)) for frames in ([combat, event], [event, combat])]
+    with torch.no_grad():
+        net = PolicyValueNet(ModelConfig(d=64, heads=4, layers=2, n_zones=19, value_hl=True)).to(device).eval()
+        sampler = CudaActorInference(net, device, graphs=True)
+        slot = sampler.prepare(batches[0])
+        for i in range(8):
+            if i == 6:
+                assert sampler.encoder.graphs
+                net.norm.bias.add_(0.25)
+                sampler.encoder.weights_loaded()
+            logits, values, score = sampler.forward(slot)
+            acts = logits.argmax(dim=1)
+            log_probs = logits.log_softmax(dim=1)
+            logp = log_probs.gather(1, acts[:, None]).squeeze(1)
+            output = sampler.readback(acts, logp, values, logits, return_distribution=True)
+            slot = sampler.prepare(batches[(i + 1) % 2])
+            cpu_acts, cpu_logp, cpu_values, cpu_probs = sampler.results(output)
+            ref, ref_values, ref_score = net.forward_phi(collate_ragged(batches[i % 2]).to(device))
+            torch.testing.assert_close(logits, ref, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(score, ref_score, atol=1e-4, rtol=1e-4)
+            np.testing.assert_array_equal(cpu_acts, acts.cpu().numpy())
+            np.testing.assert_allclose(cpu_logp, logp.cpu().numpy(), rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(cpu_values, ref_values.cpu().numpy(), rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(cpu_probs, ref.log_softmax(dim=1).cpu().numpy(), rtol=1e-4, atol=1e-4)
+
+
+def test_cuda_policy_graph_handles_prefetch_and_weight_reload(engine):
+    import torch
+    from sts2rl.cuda_actor import CudaActorInference, PolicyGraph
+    from sts2rl.model import ModelConfig, PolicyValueNet
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA graph capture")
+    combat = engine.reset_combat(fixture_spec(["FOREST_DEFENSE"] * 8))
+    event = engine.reset_run(FORESTCRAFT_ID, 0, "FULL-GRAPH", archetypes=FOCUS)
+    batches = [Ragged.from_obs(frames, np.ones(2, np.int64))
+               for frames in ([event, combat], [combat, event])]
+    device = torch.device("cuda")
+    with torch.no_grad():
+        net = PolicyValueNet(ModelConfig(d=64, heads=4, layers=2, n_zones=19, value_hl=True)).to(device).eval()
+        indexed = CudaActorInference(net, device)
+        sampler = CudaActorInference(net, device, full_graphs=True)
+        for _ in range(4):
+            sampler.forward(sampler.prepare(batches[0]))
+        first, second = (sampler.prepare(r) for r in batches)
+        assert isinstance(first[0], PolicyGraph) and first[0] is second[0]
+        for prepared, r in zip((first, second), batches):
+            actual = sampler.forward(prepared)
+            expected = indexed.forward(indexed.prepare(r))
+            for output, reference in zip(actual, expected):
+                torch.testing.assert_close(output, reference, rtol=1e-4, atol=1e-4)
+        net.content_proj.weight.add_(0.05)
+        net.norm.bias.add_(0.125)
+        sampler.weights_loaded()
+        prepared = sampler.prepare(batches[1])
+        assert prepared[0] is second[0]
+        for output, reference in zip(sampler.forward(prepared), indexed.forward(indexed.prepare(batches[1]))):
+            torch.testing.assert_close(output, reference, rtol=1e-4, atol=1e-4)
+
+
 @pytest.mark.skipif(os.environ.get("STS2_TEST_TPU") != "1", reason="requires a physical PJRT TPU")
 def test_tpu_encounter_pool_accumulation(engine, tmp_path):
     import copy

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import struct
 from dataclasses import dataclass, field
 from enum import IntEnum
 
@@ -233,37 +234,43 @@ def enemy_hp(o: Obs) -> tuple[float, float]:
 
 
 def parse(buf: bytes) -> Obs:
-    ver = int(np.frombuffer(buf, dtype=np.int32, count=1)[0])
+    if len(buf) < 4:
+        raise ValueError("Truncated observation header")
+    ver = struct.unpack_from("<i", buf)[0]
     if ver not in COMPAT_VERSIONS:
         raise ValueError(f"观测格式版本不符：引擎 {ver}，Python {FORMAT_VERSION}")
     nh = HEADER_INTS if ver >= 19 else HEADER_INTS_V18 if ver == 18 else HEADER_INTS_V17 if ver == 17 else HEADER_INTS_V16 if ver == 16 else HEADER_INTS_V15 if ver == 15 else HEADER_INTS_V14 if ver == 14 else HEADER_INTS_V13
-    a = np.zeros(HEADER_INTS, np.int32); a[:nh] = np.frombuffer(buf, dtype=np.int32, count=nh)
+    header = np.frombuffer(buf, dtype=np.int32, count=nh)
+    a = header.copy() if nh == HEADER_INTS else np.pad(header, (0, HEADER_INTS - nh))
     n, m = int(a[2]), int(a[3])
+    ntf = tok_feats_n(ver)
+    ncf = CAND_FEATS if ver >= 29 else CAND_FEATS_V28 if ver >= 26 else CAND_FEATS_V25 if ver >= 19 else CAND_FEATS_V18
+    words = nh + n * (TOK_INTS + ntf + TOK_PRIV) + m * (CAND_INTS + ncf) + 1
+    if n < 0 or m < 0 or len(buf) < 4 * words:
+        raise ValueError("Invalid observation array lengths")
     off = nh * 4
 
-    def take(dtype, count, shape):
+    def take(dtype, rows, width):
         nonlocal off
-        arr = np.frombuffer(buf, dtype=dtype, count=count, offset=off).reshape(shape)
-        off += count * 4
+        arr = np.ndarray((rows, width), dtype=dtype, buffer=buf, offset=off)
+        off += arr.nbytes
         return arr
 
-    tok_ints = take(np.int32, n * TOK_INTS, (n, TOK_INTS))
-    ntf = tok_feats_n(ver)
-    tok_feats = take(np.float32, n * ntf, (n, ntf))
+    tok_ints = take(np.int32, n, TOK_INTS)
+    tok_feats = take(np.float32, n, ntf)
     if ntf < TOK_FEATS:         # 旧版本的帧：新加的记录特征补 0
         tok_feats = np.pad(tok_feats, ((0, 0), (0, TOK_FEATS - ntf)))
-    tok_priv = take(np.float32, n * TOK_PRIV, (n, TOK_PRIV))
-    cand_ints = take(np.int32, m * CAND_INTS, (m, CAND_INTS))
-    ncf = CAND_FEATS if ver >= 29 else CAND_FEATS_V28 if ver >= 26 else CAND_FEATS_V25 if ver >= 19 else CAND_FEATS_V18
-    cand_feats = take(np.float32, m * ncf, (m, ncf))
+    tok_priv = take(np.float32, n, TOK_PRIV)
+    cand_ints = take(np.int32, m, CAND_INTS)
+    cand_feats = take(np.float32, m, ncf)
     if ncf < CAND_FEATS:        # 旧版本的帧：新加的候选特征补 0
         cand_feats = np.pad(cand_feats, ((0, 0), (0, CAND_FEATS - ncf)))
-    label_len = int(np.frombuffer(buf, dtype=np.int32, count=1, offset=off)[0])
+    label_len = struct.unpack_from("<i", buf, off)[0]
     off += 4
     labels = json.loads(buf[off:off + label_len].decode("utf-8")) if label_len else []
     off += label_len
     extra = None
     if len(buf) >= off + 4:
-        extra_len = int(np.frombuffer(buf, dtype=np.int32, count=1, offset=off)[0])
+        extra_len = struct.unpack_from("<i", buf, off)[0]
         extra = json.loads(buf[off + 4:off + 4 + extra_len].decode("utf-8"))
     return Obs(a, tok_ints, tok_feats, tok_priv, cand_ints, cand_feats, labels, extra)
