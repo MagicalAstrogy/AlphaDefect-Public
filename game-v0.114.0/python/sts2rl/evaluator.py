@@ -113,7 +113,7 @@ def _watch_parent(parent: int) -> None:
             os._exit(0)
 
 
-def _worker_init(model_cfg, tasks, counters, stop_event, caps, loop_log, device: str = "cpu", all_dir: str | None = None, merge: bool = False) -> None:
+def _worker_init(model_cfg, tasks, counters, stop_event, caps, loop_log, device: str = "cpu", all_dir: str | None = None, merge: bool = False, run_results=None) -> None:
     torch.set_num_threads(1)
     threading.Thread(target=_watch_parent, args=(os.getppid(),), daemon=True).start()
     dev = torch.device(device if device != "cuda" or torch.cuda.is_available() else "cpu")
@@ -122,10 +122,10 @@ def _worker_init(model_cfg, tasks, counters, stop_event, caps, loop_log, device:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
     _W.update(net=PolicyValueNet(model_cfg).eval().to(dev), device=dev, version=None, tasks=tasks, counters=counters,
-              stop=_Alive(stop_event, os.getppid()), caps=caps, loop_log=loop_log, all_dir=all_dir, merge=merge)
+              run_results=run_results, stop=_Alive(stop_event, os.getppid()), caps=caps, loop_log=loop_log, all_dir=all_dir, merge=merge)
 
 
-def _worker_drain(snapshot: str, version: int, envs: int) -> list[dict]:
+def _worker_drain(snapshot: str, version: int, envs: int, round_id=None) -> list[dict]:
     """从共享队列取对局打，直到队列取空。"""
     if _W["version"] != version:
         _W["net"].load_state_dict(torch.load(snapshot, map_location="cpu"))
@@ -141,8 +141,13 @@ def _worker_drain(snapshot: str, version: int, envs: int) -> list[dict]:
         c = _W["counters"][kind]
         with c.get_lock():
             c.value += 1
-    return play(_W["net"], _W["device"], next_task, envs, _W["stop"], done_one, _W["caps"], _W["loop_log"], version, all_dir=_W["all_dir"],
-                policy={"merge": True} if _W.get("merge") else None, time_cap=_W["caps"].get("_time", 600.0))
+    def report_run(game):
+        _W["run_results"].put((round_id, _run_receipt(game)))
+
+    games = play(_W["net"], _W["device"], next_task, envs, _W["stop"], done_one, _W["caps"], _W["loop_log"],
+                 version, on_result=report_run if round_id is not None else None, all_dir=_W["all_dir"],
+                 policy={"merge": True} if _W.get("merge") else None, time_cap=_W["caps"].get("_time", 600.0))
+    return [_run_receipt(game) for game in games] if round_id is not None else games
 
 
 # ---------------------------------------------------------------- 评测主循环
@@ -165,14 +170,17 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
     caps = {"run": cfg.max_steps_run, "combat": cfg.max_steps_combat, "exam": cfg.max_steps_combat,   # 考卷也是单场战斗
             "_time": cfg.eval_time_cap,     # 单局时长上限（play 的 time_cap）
             "fight": cfg.max_steps_fight}   # 整局里单场战斗的步数上限（None 不限；亡灵契约师决策记录第 10 条）
+    run_results = ctx.Queue() if cfg.downfall_full_run else None
     pool = ProcessPoolExecutor(cfg.eval_workers, mp_context=ctx, initializer=_worker_init,
                                initargs=(cfg.model, tasks, counters, stop_event, caps, str(run_dir / "eval_loops.txt"), cfg.eval_device,
-                                         str(run_dir / "eval_replays") if cfg.eval_replay_all else None, cfg.eval_merge_equiv))
+                                         str(run_dir / "eval_replays") if cfg.eval_replay_all else None, cfg.eval_merge_equiv, run_results))
     try:
         loop = _downfall_eval_loop if scope else _eval_loop
-        loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters)
+        extra = {"run_results": run_results} if run_results is not None else {}
+        loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters, **extra)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+        tasks.cancel_join_thread()
         try:
             journal = f".{scope}_eval_pending.json" if scope else ".eval_pending.json"
             if not (run_dir / journal).exists():
@@ -217,7 +225,7 @@ def _downfall_round(specs, games):
         counts = (chains if next_boss else singles).setdefault(s["encounter"], [0, 0, 0])
         counts[0] += int(win); counts[1] += 1; counts[2] += int(complete)
     wins, n, complete = (sum(row[i] for row in singles.values()) for i in range(3))
-    return {"wins": wins, "n": n, "complete": complete, "eligible": n == complete == 200 and wins >= 140,
+    return {"wins": wins, "n": n, "complete": complete, "eligible": n > 0 and n == complete and 10 * wins >= 7 * n,
             "singles": singles, "chains": chains, "games": rows}
 
 
@@ -248,7 +256,56 @@ def _downfall_run_round(seeds, games):
                 bosses=run_boss_counts(rows), games=rows)
 
 
-def _downfall_eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters):
+def _run_receipt(game):
+    """Keep the exact fields used to score an official whole game, including failed starts and stuck games."""
+    receipt = {k: game.get(k) for k in ("tag", "seed", "finished", "downfall_native", "win", "stuck",
+                                        "act", "floor", "shadowverse_boss_route")}
+    receipt["combats"] = [{k: c.get(k) for k in ("scheduled_boss", "encounter", "won")}
+                         for c in game.get("combats", []) if c.get("scheduled_boss")]
+    return receipt
+
+
+def _run_evaluation_revision():
+    """Bind resumed games to the headless engine, game rules, and policy implementation."""
+    from sts2env import env
+    from sts2env.gamever import catalog_path
+    from .content import ENCHANT_EFFECTS
+    game = Path(os.environ.get("STS2_GAME_DIR", env.DEFAULT_GAME_DIR))
+    modules = Path(__file__).parent
+    catalog = env.REPO / "engine" / "catalog"
+    files = {"engine": env.DEFAULT_DLL, "game": game / "sts2.dll", "catalog": catalog_path(),
+             "policy_vocab": catalog / "vocab.txt", "env.py": Path(env.__file__),
+             "protocol.py": Path(env.__file__).with_name("protocol.py")}
+    for path in (modules / name for name in ("evaluator.py", "actor.py", "greedy.py", "features.py", "model.py",
+                                            "content.py", "catalog.py", "downfall.py")):
+        files[path.name] = path
+    mods = game / "mods"
+    if mods.is_dir():
+        for mod in mods.iterdir():
+            if mod.is_dir():
+                for path in mod.rglob("*"):
+                    if path.is_file() and path.suffix.lower() in {".dll", ".json", ".pck"}:
+                        files[path.relative_to(game).as_posix()] = path
+    hashes = {name: _weight_hash(path) for name, path in files.items()}
+    # The native process accepts separate vocabulary and auto-relic files. The
+    # Python policy reconstructs its nonpersistent content table when it loads.
+    optional = {"native_vocab": Path(os.environ.get("STS2_VOCAB") or catalog / "vocab.txt"),
+                "auto_relics": Path(os.environ.get("STS2_NO_DOWNSIDE_RELICS") or catalog / "no_downside_relics.txt"),
+                "enchant_effects": ENCHANT_EFFECTS}
+    hashes.update({name: _weight_hash(path) if path.is_file() else None for name, path in optional.items()})
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+
+
+def _add_run_receipt(rows, cases, row):
+    tag = row["tag"]
+    if type(tag) is not int or not 0 <= tag < len(cases) or row["seed"] != cases[tag]:
+        raise ValueError("Unassigned seed in partial Downfall assessment")
+    if tag in rows and rows[tag] != row:
+        raise ValueError("Conflicting outcomes for a scheduled Downfall run")
+    rows[tag] = row
+
+
+def _downfall_eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters, run_results=None):
     whole_run = cfg.downfall_full_run
     bank_name = cfg.downfall_run_assessment_bank if whole_run else cfg.downfall_assessment_bank
     if not bank_name:
@@ -269,6 +326,7 @@ def _downfall_eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, 
     mastered = run_dir / f"{prefix}_mastered.json"
     version, last = -1, 0.0
     policy_stage = {}
+    native_revision = _run_evaluation_revision() if run_results is not None else None
     while not alive.is_set() and not mastered.is_file():
         scored = None
         if pending_path.is_file():
@@ -278,7 +336,19 @@ def _downfall_eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, 
                 raise ValueError("The pending Downfall assessment inputs changed")
             result_path = results / f"v{version}.json"
             if result_path.is_file():
-                scored = committed_assessment(rec, json.loads(result_path.read_text()))
+                result = json.loads(result_path.read_text())
+                partial = rec.pop("partial_round", None)
+                scored = committed_assessment(rec, result)
+                if partial is not None:
+                    k = len(rec["rounds"])
+                    if (not whole_run or partial["settings"]["round"] != k or k >= len(scored["rounds"])
+                            or partial["settings"]["snapshot"] != rec["snapshot_sha256"]
+                            or partial["settings"]["bank"] != bank_sha):
+                        raise ValueError("The scored Downfall assessment differs from the partial round")
+                    checked = _downfall_run_round(rounds[k], partial["games"])
+                    if any(row["observed"] and row != scored["rounds"][k]["games"][i]
+                           for i, row in enumerate(checked["games"])):
+                        raise ValueError("The scored Downfall assessment differs from a saved game")
         else:
             if time.time() - last < cfg.eval_every_s or (run_dir / "PAUSE").exists():
                 time.sleep(2)
@@ -301,6 +371,23 @@ def _downfall_eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, 
                 rec.update(kind=RUN_KIND, source_checkpoint_sha256=policy_stage["sha256"])
             _atomic_write_json(pending_path, rec)
         last = time.time()
+        settings = None
+        if scored is None:
+            flags = cfg.cut_flags(evaluating=True)
+            if whole_run:
+                flags.update(route_summary=cfg.route_summary)
+                if cfg.manual_gold_start is not None and version >= cfg.manual_gold_start + cfg.manual_gold_span:
+                    flags["auto_gold"] = False
+            if run_results is not None:
+                settings = dict(snapshot=rec["snapshot_sha256"], bank=bank_sha, native=native_revision,
+                                flags=flags, merge=cfg.eval_merge_equiv, device=cfg.eval_device, envs=cfg.eval_envs,
+                                caps=[cfg.max_steps_run, cfg.max_steps_fight, cfg.eval_time_cap])
+                # Only qualifying rounds can contribute to a mastery result. A
+                # different vocabulary or ruleset changes the effective frozen policy.
+                if any(r["eligible"] and r.get("evaluation_settings") != settings for r in rec["rounds"]):
+                    rec["rounds"] = []
+                    rec.pop("partial_round", None)
+                    _atomic_write_json(pending_path, rec)
         next_round = len(rounds) if scored is not None else len(rec["rounds"])
         for k in range(next_round, len(rounds)):
             if rec["rounds"] and not rec["rounds"][-1]["eligible"]:
@@ -308,30 +395,58 @@ def _downfall_eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, 
             cases = rounds[k]
             counter = counters[task_kind]
             counter.value = 0
-            flags = cfg.cut_flags(evaluating=True)
-            if whole_run:
-                manual_gold = cfg.manual_gold_start is not None and version >= cfg.manual_gold_start + cfg.manual_gold_span
-                flags.update(route_summary=cfg.route_summary)
-                if manual_gold:
-                    flags["auto_gold"] = False
+            saved = {}
+            round_id = None
+            if run_results is not None:
+                round_id = (version, rec["snapshot_sha256"], k)
+                partial = rec.get("partial_round", {})
+                if partial.get("settings") == dict(settings, round=k):
+                    for row in partial["games"]:
+                        _add_run_receipt(saved, cases, row)
+                counter.value = len(saved)
             for i, case in enumerate(cases):
+                if i in saved:
+                    continue
                 req = (whole_run_request(case) if whole_run else
                        dict(mode="combat", spec=case, shadowverse_bosses=True, downfall_combat=True))
                 tasks.put((dict(req, tag=i, **flags), task_mode, task_kind))
             prog = Progress(run_dir / f"{prefix}_eval_progress.json",
                             {"version": version, "round": k + 1, "start": time.time(),
                              "runs": len(cases) if whole_run else 0, "combats": 0 if whole_run else len(cases)})
-            futs = [pool.submit(_worker_drain, snapshot, version, cfg.eval_envs) for _ in range(cfg.eval_workers)]
-            while not alive.is_set():
+            args = (round_id,) if round_id is not None else ()
+            futs = [pool.submit(_worker_drain, snapshot, version, cfg.eval_envs, *args)
+                    for _ in range(min(cfg.eval_workers, len(cases) - len(saved)))]
+            previous = list(saved.values())
+            while True:
                 _, waiting = wait(futs, timeout=1)
+                if run_results is not None:
+                    count = len(saved)
+                    while True:
+                        try:
+                            result_id, row = run_results.get_nowait()
+                        except queue.Empty:
+                            break
+                        if result_id == round_id:
+                            _add_run_receipt(saved, cases, row)
+                    if len(saved) != count:
+                        rec["partial_round"] = dict(settings=dict(settings, round=k), games=list(saved.values()))
+                        _atomic_write_json(pending_path, rec)
                 done = counter.value
                 prog.update(done if whole_run else 0, 0 if whole_run else done, force=not waiting)
+                if alive.is_set():
+                    return
                 if not waiting:
                     break
-            if alive.is_set():
-                return
-            games = [game for f in futs for game in f.result()]
-            rec["rounds"].append(_downfall_run_round(cases, games) if whole_run else _downfall_round(cases, games))
+            games = previous + [game for f in futs for game in f.result()]
+            if run_results is not None:
+                returned = {game["tag"]: _run_receipt(game) for game in games}
+                if any(returned.get(tag) != row for tag, row in saved.items()):
+                    raise ValueError("The Downfall worker return differs from a saved game")
+            rec.pop("partial_round", None)
+            result_round = _downfall_run_round(cases, games) if whole_run else _downfall_round(cases, games)
+            if settings is not None and result_round["eligible"]:
+                result_round["evaluation_settings"] = settings
+            rec["rounds"].append(result_round)
             _atomic_write_json(pending_path, rec)
         if scored is None:
             rec["qualified"] = len(rec["rounds"]) == RUN_EXAM_ROUNDS and all(r["eligible"] for r in rec["rounds"])
@@ -920,6 +1035,8 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
     out = []
     vocab = Catalog().vocab
     pol = policy or {}
+    plain_model = type(net) is PolicyValueNet
+    greedy_only = plain_model and not (pol.keys() - {"merge"})
     rng = np.random.default_rng(pol.get("seed", 0))
     explore = {k: float(v) for k, v in (pol.get("explore") or {}).items() if float(v) > 0}
     shadowverse_routes = {}
@@ -1112,9 +1229,17 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
             ids = list(obs)
             modes = np.array([pol.get("mode_as", mode_of[i]) for i in ids])
             with torch.no_grad():
-                rg = Ragged.from_obs([obs[i] for i in ids], modes)
-                # 成员结构不同的集成（tools/ability_test.py 的 EnsembleNet）自己按各成员的配置组批
-                logits, _ = net.from_ragged(rg, device) if hasattr(net, "from_ragged") else net(collate_ragged(rg).to(device))
+                if greedy_only and all(obs[i].num_actions == 1 for i in ids):
+                    # 每局只有一个合法动作，回放记录的选择概率均为 1。
+                    logits = torch.zeros((len(ids), 1), device=device)
+                else:
+                    rg = Ragged.from_obs([obs[i] for i in ids], modes)
+                    if plain_model:
+                        logits = net.policy_logits(collate_ragged(rg).to(device))
+                    elif hasattr(net, "from_ragged"):
+                        logits, _ = net.from_ragged(rg, device)
+                    else:
+                        logits, _ = net(collate_ragged(rg).to(device))
                 if pol.get("mode_cmp") is not None:
                     l2, _ = net(collate_ragged(Ragged.from_obs([obs[i] for i in ids], np.full(len(ids), pol["mode_cmp"]))).to(device))
                     lp1, lp2 = torch.log_softmax(logits.float(), -1), torch.log_softmax(l2.float(), -1)
@@ -1122,11 +1247,13 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
                     kl = torch.where(ok, lp1.exp() * (lp1 - lp2), torch.zeros_like(lp1)).sum(-1)
                     c = pol.setdefault("_cmp", [0, 0, 0.0])
                     c[0] += len(ids); c[1] += int((logits.argmax(-1) == l2.argmax(-1)).sum()); c[2] += float(kl.sum())
-            probs = torch.softmax(logits.float(), -1).cpu().numpy() if any(tape.get(i) is not None for i in ids) else None
-            acts = logits.argmax(-1).tolist()
+            probs = None
+            if pol.get("merge") or any(tape.get(i) is not None for i in ids):
+                probs = torch.softmax(logits.float(), -1).cpu().numpy()
             if pol.get("merge"):
-                pm = torch.softmax(logits.float(), -1).cpu().numpy()
-                acts = [merged_argmax(obs[i], pm[k]) for k, i in enumerate(ids)]
+                acts = [merged_argmax(obs[i], probs[k]) for k, i in enumerate(ids)]
+            else:
+                acts = logits.argmax(-1).tolist()
             if pol.get("bias"):         # 成套偏离测试（决策记录 265）：选卡奖励、商店买牌时偏向指定流派的牌
                 bset, bd = pol["bias"]["cards"], float(pol["bias"]["delta"])
                 lg = logits.float().cpu().numpy()
@@ -1168,7 +1295,7 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
                             elif skipped and st[1] == 0:
                                 st[1] = 2
                         if skipped:
-                            p = torch.softmax(logits[k].float(), -1).cpu().numpy()
+                            p = probs[k] if probs is not None else torch.softmax(logits[k].float(), -1).cpu().numpy()
                             relic_skips[i].append(dict(relic_skip_detail(obs[i], a, vocab, names, ks, p), seed=seed_of.get(i)))
                     if obs[i].decision.name == "CARD_REWARD":
                         names, picked = card_offer(obs[i], a, vocab)

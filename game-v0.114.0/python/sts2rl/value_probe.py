@@ -45,6 +45,8 @@ def context(cfg):
         bvm = Path(cfg.bv_model) if getattr(cfg, 'bv_model', '') else None
         rewards.update({k: getattr(cfg, k, None) for k in ('bv_shaping', 'bv_model', 'bv_start', 'bv_ramp')},
                        bv_model_sha256=hashlib.sha256(bvm.read_bytes()).hexdigest() if bvm and bvm.is_file() else None)
+    if cfg.deck_size_limit or cfg.boss_end_hp_penalty:
+        rewards.update(deck_size_limit=cfg.deck_size_limit, boss_end_hp_penalty=cfg.boss_end_hp_penalty)
     behavior = {k: getattr(cfg, k, None) for k in BEHAVIOR_KEYS}
     repo=Path(__file__).resolve().parents[2]
     paths=['python/sts2rl/actor.py','python/sts2rl/train.py','python/sts2rl/model.py','python/sts2rl/value_probe.py',

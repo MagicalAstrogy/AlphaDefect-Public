@@ -196,6 +196,10 @@ public static class Server
                         lastReset = line; tape.Clear(); detailLogged = false; GodotShim.LastErrorFull = "";   // 报错全文只留这一局的
                         run?.Dispose();
                         run = null; decision = null;   // 开局失败时不能留着已释放的旧会话
+                        // The old run has been disposed. Reclaim unused managed pages before
+                        // allocating the next game when the actor reports rising memory use.
+                        if (req.TryGetProperty("trim_managed_heap", out var trim) && trim.ValueKind == JsonValueKind.True)
+                            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
                         labels = req.TryGetProperty("labels", out var lb) && lb.GetBoolean();
                         string mode = req.TryGetProperty("mode", out var m) ? m.GetString()! : "run";
                         snapshots = mode != "combat" && req.TryGetProperty("snapshots", out var sn) && sn.GetBoolean();
@@ -225,6 +229,8 @@ public static class Server
                         int bonusHp = req.TryGetProperty("bonus_hp", out var bhp) && bhp.ValueKind == JsonValueKind.Number ? bhp.GetInt32() : 0;
                         if (bonusHp is < 0 or > 500) throw new ArgumentException($"bonus_hp 须在 0–500，收到 {bonusHp}");
                         HeadlessRun.BonusHp = bonusHp;
+                        var handOptions = mode == "combat" ? req.GetProperty("spec") : req;
+                        FixedBossHands.Reset(handOptions.TryGetProperty("fixed_boss_hands", out var fixedHands) && fixedHands.GetBoolean());
                         HeadlessRun.ShadowverseBossesEnabled = req.TryGetProperty("shadowverse_bosses", out var bosses)
                             && bosses.GetBoolean();
                         HeadlessRun.SelectedArchetypes = req.TryGetProperty("archetypes", out var archEl) && archEl.ValueKind == JsonValueKind.Array

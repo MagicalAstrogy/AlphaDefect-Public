@@ -262,11 +262,11 @@ class CudaActorInference:
         slot.consumed.record(stream)
         return result
 
-    def readback(self, acts, logp, values, logits, *, return_distribution):
+    def readback(self, acts, logp, values, logits, *, return_distribution, log_probs=None):
         # Store action bits exactly alongside the floating-point outputs in one DMA.
         columns = [acts.int().view(torch.float32)[:, None], logp.float()[:, None], values.float()[:, None]]
         if return_distribution:
-            columns.append(torch.log_softmax(logits.float(), dim=-1))
+            columns.append(log_probs if log_probs is not None else torch.log_softmax(logits.float(), dim=-1))
         packed = torch.cat(columns, 1)
         if self.host_result is None or self.host_result.numel() < packed.numel():
             self.host_result = torch.empty(packed.numel(), pin_memory=True, dtype=torch.float32)

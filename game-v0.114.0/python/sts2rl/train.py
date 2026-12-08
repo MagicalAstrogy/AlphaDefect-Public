@@ -40,7 +40,7 @@ from .features import Ragged, collate_ragged
 from .catalog import Catalog
 from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, checkpoint_content_names, load_state, packed_candidate_meta, packed_meta, use_tf32, zero_new_vocab
 from .content import CATALOG_VERSION, remap_columns
-from .muon import Muon, select as muon_select
+from .muon import CudaGraphMuon, Muon, select as muon_select
 from .search_kl import kl_loss as search_kl_loss
 from .schedulefree import AdamScheduleFree
 from . import winprob_online as wpo
@@ -198,12 +198,21 @@ def ppg_aux_phase(net, fwd, opt, buf: list[dict], cfg, device, own_clip, hl_coef
             "ppg_seconds": round(time.time() - t0, 1)}
 
 
-def hl_target(r: torch.Tensor, edges: torch.Tensor, sigma: float) -> torch.Tensor:
+def _prepare_hl_target(edges: torch.Tensor, sigma: float):
     """HL-Gauss 软标签（决策记录 261）：以回报为中心、标准差 sigma × 桶宽的正态分布落在各桶里的概率，范围外的回报先截到两端，再按桶内总概率归一。"""
     s = sigma * float(edges[1] - edges[0]) * 2 ** 0.5
-    cdf = torch.special.erf((edges[None, :] - r.clamp(float(edges[0]), float(edges[-1]))[:, None]) / s)
-    p = cdf[:, 1:] - cdf[:, :-1]
-    return p / p.sum(-1, keepdim=True).clamp(min=1e-12)
+    lo, hi = float(edges[0]), float(edges[-1])
+
+    def probabilities(r: torch.Tensor) -> torch.Tensor:
+        cdf = torch.special.erf((edges[None, :] - r.clamp(lo, hi)[:, None]) / s)
+        p = cdf[:, 1:] - cdf[:, :-1]
+        return p / p.sum(-1, keepdim=True).clamp(min=1e-12)
+
+    return probabilities
+
+
+def hl_target(r: torch.Tensor, edges: torch.Tensor, sigma: float) -> torch.Tensor:
+    return _prepare_hl_target(edges, sigma)(r)
 
 
 LAG_BINS = 11
@@ -847,10 +856,11 @@ def main(argv=None):
     if cfg.checkpoint_write_ahead < 0:
         raise SystemExit("checkpoint_write_ahead must be nonnegative")
     cfg.character = normalize_character(cfg.character)
-    focused = bool(cfg.downfall_combat_bank)
+    practice_enabled = bool(cfg.downfall_combat_bank)
     whole_run = cfg.downfall_full_run
+    focused = practice_enabled and not whole_run
     if whole_run:
-        if (focused or cfg.character != FORESTCRAFT_ID or cfg.rolling_archetypes
+        if (cfg.character != FORESTCRAFT_ID or cfg.rolling_archetypes
                 or cfg.shadowverse_boss_curriculum or cfg.train_bonus_hp or cfg.skip_easy):
             raise ValueError("Downfall whole runs require fixed Forestcraft with native fights and health")
         if cfg.eval_runs and not cfg.eval_use_ema:
@@ -858,7 +868,9 @@ def main(argv=None):
         run_bank_path = data_path(cfg.downfall_run_assessment_bank)
         run_assessment_cases(run_bank_path)
         run_bank_sha = file_sha256(run_bank_path)
-    elif focused:
+    if practice_enabled:
+        if whole_run and not 0 < cfg.run_fraction < 1:
+            raise ValueError("Mixed Downfall training requires a run_fraction strictly between 0 and 1")
         if cfg.rolling_archetypes or cfg.shadowverse_boss_curriculum or cfg.train_bonus_hp:
             raise ValueError("Focused Downfall requires fixed archetypes and native player health")
         if not 0 <= cfg.downfall_chain_fraction < 1:
@@ -891,6 +903,8 @@ def main(argv=None):
         print(f"PPO CUDA stream priority {learner_stream.priority}", flush=True)
     net = PolicyValueNet(cfg.model).to(device)
     net.fast = cfg.learner_fast and device.type == "cuda"
+    if net.fast and cfg.learner_varlen_flash and cfg.learner_bf16 and not cfg.learner_compile:
+        net.enable_varlen_flash(device)
     if net.fast and cfg.learner_fuse_token_sums and not cfg.learner_compile:
         net.fuse_token_sums()
     # PPO 小批循环里的前向（learner_compile 时编译；参数与 net 共用，存检查点、牌组打分仍走 net）
@@ -1110,7 +1124,8 @@ def main(argv=None):
               f"平均权重 lr_max^{cfg.sf_power}·k^{cfg.sf_r}；{sf_msg}", flush=True)
     muon = None
     if cfg.optimizer == "muon":
-        muon = Muon(muon_select(net), cfg.muon_lr or cfg.lr, cfg.muon_momentum, cfg.muon_nesterov, cfg.muon_ns_steps,
+        optimizer_type = CudaGraphMuon if cfg.muon_cuda_graph else Muon
+        muon = optimizer_type(muon_select(net), cfg.muon_lr or cfg.lr, cfg.muon_momentum, cfg.muon_nesterov, cfg.muon_ns_steps,
                     sf=cfg.sf_muon, sf_beta=cfg.sf_beta1, sf_warmup=cfg.sf_warmup, sf_power=cfg.sf_power, sf_r=cfg.sf_r)     # sf_muon：免调度平均（愚者决策记录第 16 条）
         msd = blob.get("muon") if ckpt.exists() else None
         if msd and cn_remap is not None and "content_proj.weight" in (msd.get("buf") or {}):
@@ -1140,9 +1155,7 @@ def main(argv=None):
     if cfg.wp_shaping > 0:
         wb = blob.get("winprob") if ckpt.exists() else None
         init = wb or (torch.load(os.path.expanduser(cfg.wp_init), map_location="cpu") if cfg.wp_init and os.path.exists(os.path.expanduser(cfg.wp_init)) else None)
-        wp_net = wpo.build((init or {}).get("args")).to(device)
-        if init:
-            wp_net.load_state_dict(init["model"])
+        wp_net = wpo.build_for_training(cfg.model.vocab_size, init).to(device)
         wp_steps = (wb or {}).get("steps", 0)
         wp_rounds = (wb or {}).get("rounds", wp_steps)      # 训练过的更新次数（升系数按它算）；旧检查点每次更新只训一步，同步数
         wp_opt = torch.optim.AdamW(wp_net.parameters(), lr=cfg.wp_lr, weight_decay=0.01)
@@ -1208,6 +1221,11 @@ def main(argv=None):
         else:
             boss_stage = dict(kind=RUN_KIND, sha256=file_sha256(ckpt), assessment_sha256=run_bank_sha,
                               first_policy_version=version, first_policy_steps=total_steps)
+        if practice_enabled:
+            boss_stage["boss_practice"] = dict(run_fraction=cfg.run_fraction, training_bank_sha256=bank_sha,
+                                              chain_fraction=cfg.downfall_chain_fraction)
+        else:
+            boss_stage.pop("boss_practice", None)
         _atomic_write_json(run_dir / "downfall_run_start.json", boss_stage)
     elif focused:
         if boss_stage.get("kind") == FOCUS_KIND:
@@ -1272,7 +1290,7 @@ def main(argv=None):
         mirror_archetypes = cfg.rolling_archetypes or ((focused or whole_run) and arch_init is not None)
         bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), feeder.buf.put, weights_path,
                               archetype_path=state_path(run_dir) if mirror_archetypes else None,
-                              native_revision=trajectory_revision() if whole_run else None)
+                              native_revision=trajectory_revision(cfg) if whole_run else None)
         bridge.set_version(version, wire)
         del wire
         print(f"双机协同：在 {cfg.bridge_bind}:{cfg.bridge_port} 等远程采集机", flush=True)
@@ -1290,13 +1308,14 @@ def main(argv=None):
     except Exception:
         pass
     log = open(run_dir / "log.jsonl", "a", encoding="utf-8")
-    recent = deque(maxlen=400)
     label_stats = LabelStats(cfg.run_dir)
     distill = DistillBuffer(cfg) if cfg.distill_on else None
     phi_buf: deque = deque(maxlen=cfg.phi_buffer)      # 牌组打分的标签：(局面视图, 幕, 成绩)
     ppg_buf: list = []              # 阶段式策略梯度（决策记录 266）存下的最近几版局面
     macro_pending: dict = {}        # 局外优势跨段计算（决策记录 255）：局编号 → [最后收到的时刻, 各段的局外决策]
     group_pending: dict = {}        # 同种子成组采集（决策记录 267）：种子 → [第一局到的时刻, 组大小, 各局的延后局外轨迹（没有局外步为 None）]
+    # The bin edges are fixed for the lifetime of this learner. Read their bounds once.
+    value_target = _prepare_hl_target(net.hl_edges, cfg.hl_sigma) if cfg.model.value_hl else None
     group_c = 0.0                   # 同组基线的控制变量系数（逐版滑动平均，从 0 起：先不加噪声，等估出来再用）
     if cfg.combat_anchor_rows not in ("combat", "macro", "all"):
         raise SystemExit(f"combat_anchor_rows 只能是 combat / macro / all（现在是 {cfg.combat_anchor_rows!r}）")
@@ -1350,11 +1369,14 @@ def main(argv=None):
                     raise RuntimeError(f"采集进程 {rank} 出错：\n{item}")
                 if bool(item.get("shadowverse_bosses")) != bool(boss_stage):
                     continue
-                if bool(item.get("downfall_combat")) != focused:
+                is_practice = bool(item.get(FOCUS_KIND))
+                if is_practice and not practice_enabled:
                     continue
-                if bool(item.get(RUN_KIND)) != whole_run:
+                if not is_practice and focused:
                     continue
-                if whole_run:
+                if bool(item.get(RUN_KIND)) != (whole_run and not is_practice):
+                    continue
+                if item.get(RUN_KIND):
                     route = item.get("shadowverse_boss_route")
                     if (item["mode"] != MODE_RUN or not item.get("run_seed", "").startswith(RUN_TRAIN_SEED_PREFIX)
                             or not native_run_route(route)):
@@ -1365,13 +1387,14 @@ def main(argv=None):
                         whole_run_rows.append(dict(rank=rank, **{k: item[k] for k in (
                             "gid", "version", "run_seed", "shadowverse_boss_route", "fought_bosses",
                             "fought_boss_results", "win", "stuck", "floor", "final_act", "run_len")}))
-                if focused and (item["mode"] != MODE_COMBAT or ACT_OF.get(item["encounter"]) != item["act"] or not item["real"]):
+                if is_practice and (item["mode"] != MODE_COMBAT or item["encounter"] not in ACT_OF
+                                    or ACT_OF[item["encounter"]] != item["act"] or not item["real"]):
                     raise ValueError("Invalid native Downfall trajectory")
                 item["remote"] = rank >= REMOTE_RANK0       # 远程采集机（bridge.py）的采集进程编号从 REMOTE_RANK0 起
                 if item["mode"] == MODE_RUN:
                     run_items.append(item)
                 if not item.get("segment"):     # 整局中途送出的段只用来学习，不算一局
-                    recent.append(item); ended.append(item)
+                    ended.append(item)
                 if item.get("wp") and wp_net is not None:
                     for r in item["wp"]:
                         if len(wp_buf) < cfg.wp_buffer:
@@ -1474,7 +1497,7 @@ def main(argv=None):
                     adv_n[grp] = (adv[grp] - adv[grp].mean()) / (adv[grp].std() + 1e-8)
             w_pi = np.where(legacy, 0.0, np.where(macro, 0.0 if cfg.combat_only_pi else cfg.macro_pi_coef, 0.0 if cfg.macro_only_pi else 1.0)).astype(np.float32)   # 旧办法：强制探索的步不进策略梯度
             if whole_run and cfg.downfall_act3_pi_coef != 1.0:
-                w_pi[data.header[:, 6] == 2] *= cfg.downfall_act3_pi_coef
+                w_pi[(data.mode == MODE_RUN) & (data.header[:, 6] == 2)] *= cfg.downfall_act3_pi_coef
             w_pi[det] = 0.0
             det_used = int(det[use].sum())
             N = len(use)
@@ -1586,7 +1609,8 @@ def main(argv=None):
                     if cfg.model.value_hl:
                         z = ex["hl_logits"].float(); vs = ex["v_scalar"].float()
                         logq = F.log_softmax(z, -1)
-                        l_hl = -(hl_target(R, net.hl_edges, cfg.hl_sigma) * logq).sum(-1).mean()
+                        hl_log_likelihood = (value_target(R) * logq).sum(-1)
+                        l_hl = -hl_log_likelihood.mean()
                         l_vs = F.mse_loss(vs, R)
                         # 只读主干时数值头一直按全权重训练主干（交叉熵传不回主干，再按 1 − β 降数值头，主干就没有价值方面的梯度了）
                         l_vt = w_scalar * l_vs + hl_coef_cur * l_hl
@@ -1719,7 +1743,7 @@ def main(argv=None):
                             if cfg.model.value_hl:
                                 v_hl = logq.exp() @ net.hl_centers
                                 r2[0] = l_hl.detach(); r2[1] = ((v_hl - R) ** 2).mean(); r2[2] = l_vs.detach()
-                                hm = -(hl_target(R, net.hl_edges, cfg.hl_sigma) * logq).sum(-1)
+                                hm = -hl_log_likelihood.detach()
                                 r2[3] = (hm * mb).sum() / n_mb.clamp(min=1); r2[4] = ((v_hl - R) ** 2 * mb).sum() / n_mb.clamp(min=1)
                                 r2[5] = ((vs - R) ** 2 * mb).sum() / n_mb.clamp(min=1)
                             if cfg.model.combat_aux:
@@ -1887,7 +1911,7 @@ def main(argv=None):
                 boss_stage = begin_boss_stage(run_dir, arch_cur, version, net, ema, opt, muon)
                 boss_stage["first_policy_steps"] = total_steps
                 warmup_left = cfg.opt_warmup
-                for buffer in (macro_pending, group_pending, ppg_buf, phi_buf, recent, wp_buf):
+                for buffer in (macro_pending, group_pending, ppg_buf, phi_buf, wp_buf):
                     buffer.clear()
                 wp_pos = 0
                 group_c = 0.0
@@ -1924,8 +1948,8 @@ def main(argv=None):
             run_deaths: dict[str, int] = {}
             run_bosses: dict[str, list[int]] = {}
             downfall_counts = {}
-            if focused:
-                for t in ended:
+            if practice_enabled:
+                for t in boss:
                     key = t["encounter"]
                     if t["chain"]:
                         key += "/chain"
@@ -1940,7 +1964,7 @@ def main(argv=None):
             if compiled_forward is not None:
                 backend = "inductor" if compiled_forward.graph_calls else "pending"
             rec = {"ppo_forward_backend": backend, "time": round(now, 1), "version": version, "total_steps": total_steps, "sps": round(sps), "episodes": len(ended), "dropped": dropped, "stale_steps": stale, "long_kept": long_kept,
-                   **({FOCUS_KIND: downfall_counts} if focused else {}),
+                   **({FOCUS_KIND: downfall_counts} if practice_enabled else {}),
                    **({RUN_KIND: {"episodes": len(whole_run_rows), "wins": sum(row["win"] for row in whole_run_rows),
                                    "stuck": sum(row["stuck"] for row in whole_run_rows)}} if whole_run else {}),
                    **({"macro_deferred": n_deferred, "macro_pending": len(macro_pending),

@@ -72,9 +72,13 @@ def describe(o, action: int, probs: np.ndarray) -> dict:
 
     powers: dict[int, list] = {}
     pvals: dict[int, list] = {}
+    card_attachments: dict[int, list] = {}
     for j in np.flatnonzero(kind == TokenKind.POWER):
         powers.setdefault(int(owner[j]), []).append([int(vid[j]), _i(tf[j, 0])])
         pvals.setdefault(int(owner[j]), []).append(_i(tf[j, 2]))
+        parent = int(owner[j])
+        if 0 <= parent < len(kind) and kind[parent] in (TokenKind.CARD, TokenKind.SELECTED_CARD):
+            card_attachments.setdefault(parent, []).append([int(vid[j])] + [_i(x) for x in tf[j, :7]])
     moves: dict[int, list] = {}
     for j in np.flatnonzero(kind == TokenKind.MOVE):
         moves.setdefault(int(owner[j]), []).append([int(vid[j]), _i(tf[j, 0]), round(float(tf[j, 1]), 2), _i(tf[j, 5]), _i(tf[j, 4])])
@@ -115,8 +119,11 @@ def describe(o, action: int, probs: np.ndarray) -> dict:
     else:
         r["deck"] = [[int(vid[j]), _i(tf[j, 3])] for j in np.flatnonzero((kind == TokenKind.CARD) & (zone == Zone.DECK))]
     cx = []
+    cxa = []
     for j in np.flatnonzero((kind == TokenKind.CARD) | (kind == TokenKind.SELECTED_CARD)):
         aff = powers.get(int(j))
+        if j in card_attachments:
+            cxa.append([int(zone[j]), int(vid[j]), _i(tf[j, 3]), card_attachments[j]])
         if ti[j, 4] or aff:
             cx.append([int(zone[j]), int(vid[j]), _i(tf[j, 3]), int(ti[j, 4]), _i(tf[j, 13]), aff[0][0] if aff else 0, aff[0][1] if aff else 0])
     if cx:
@@ -128,11 +135,6 @@ def describe(o, action: int, probs: np.ndarray) -> dict:
     # 补全（第十一份外部评审，决策记录 204）：rel、cx 保持原样（胜率模型读它们），另记遗物的全部特征（计数、蜡制、失效、激活、本场已触发、
     # 融化顺序等，记录特征 0–7）与每张牌的全部附加记录（附魔失效、苦痛、费用有效期、重放、副本、疯狂科学等，每条带能力记录特征 0–6），可以完整复核观测
     r["relx"] = [[int(vid[j])] + [_i(x) for x in tf[j, :8]] for j in np.flatnonzero((kind == TokenKind.RELIC) & (zone == Zone.ALLY))]
-    cxa = []
-    for j in np.flatnonzero((kind == TokenKind.CARD) | (kind == TokenKind.SELECTED_CARD)):
-        att = [[int(vid[k])] + [_i(x) for x in tf[k, :7]] for k in np.flatnonzero((kind == TokenKind.POWER) & (owner == j))]
-        if att:
-            cxa.append([int(zone[j]), int(vid[j]), _i(tf[j, 3]), att])
     if cxa:
         r["cxa"] = cxa
     r["pot"] = [[int(vid[j]), _i(tf[j, 0])] for j in np.flatnonzero((kind == TokenKind.POTION) & (zone == Zone.ALLY))]

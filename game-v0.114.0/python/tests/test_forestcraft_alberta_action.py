@@ -5,7 +5,7 @@ def test_recursive_alberta_play_reaches_the_native_following_turns():
     replay(CASES[0])
 
 
-def test_unfinished_monster_action_still_reports_the_actual_error():
+def test_homecoming_monster_action_preserves_the_native_outcome():
     replay(CASES[1])
 
 

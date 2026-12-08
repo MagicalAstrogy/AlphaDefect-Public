@@ -118,7 +118,7 @@
   "combat_dmg_coef": 0.1,
   "run_potion_coef": 0.05,
   "elite_potion_free": false,
-  "relic_coef": 0.05,
+  "relic_coef": 0.0,
   "manual_gold_start": null,
   "manual_gold_span": 2000,
   "relic_skip_penalty": 0.0,

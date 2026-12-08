@@ -27,9 +27,9 @@ CHUNK = SHUFFLE_BLOCK
 class WeightFile:
     """An unlinked, immutable payload after flush. Independent readers may use it concurrently."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, file=None):
         self.directory = directory
-        self.file = tempfile.TemporaryFile(dir=directory)
+        self.file = tempfile.TemporaryFile(dir=directory) if file is None else file
         weakref.finalize(self, self.file.close)
         self.size = 0
 
@@ -46,8 +46,8 @@ class WeightFile:
         return block
 
     @classmethod
-    async def receive(cls, reader, length, directory):
-        payload = cls(directory)
+    async def receive(cls, reader, length, directory, *, file=None):
+        payload = cls(directory, file)
         while len(payload) < length:
             payload.write(await reader.readexactly(min(CHUNK, length - len(payload))))
         payload.file.flush()
@@ -131,7 +131,7 @@ def encode_weights(data, base, codec="zlib"):
 
 class CollectorRelay:
     def __init__(self, upstream_port, token, upstream_delta_port=None, cache_dir=None, max_weight_transfers=0,
-                 *, upstream_weight_codec="zlib"):
+                 *, upstream_weight_codec="zlib", raw_cache_bytes=0, memory_reserve_bytes=0):
         self.upstream_port = upstream_port
         self.upstream_delta_port = upstream_delta_port
         if upstream_weight_codec not in ("zlib", "zstd"):
@@ -146,8 +146,38 @@ class CollectorRelay:
             raise ValueError("max_weight_transfers must be nonnegative")
         self.weight_slots = asyncio.Semaphore(max_weight_transfers) if max_weight_transfers else contextlib.nullcontext()
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        if min(raw_cache_bytes, memory_reserve_bytes) < 0 or (raw_cache_bytes and self.cache_dir is None):
+            raise ValueError("A bounded raw cache requires a disk cache and nonnegative limits")
+        self.raw_cache_bytes = raw_cache_bytes
+        self.memory_reserve_bytes = memory_reserve_bytes
+        self.raw_files = []
         if self.cache_dir is not None:
             self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def raw_file(self, size):
+        """Reserve tmpfs for an incoming raw snapshot. Shared history and slow readers pin the reservation."""
+        if not self.raw_cache_bytes:
+            return None
+        self.raw_files = [(ref, n) for ref, n in self.raw_files if ref() is not None]
+        pagesize = os.sysconf("SC_PAGE_SIZE")
+        allocated = (size + pagesize - 1) // pagesize * pagesize
+        if allocated + sum(n for _, n in self.raw_files) > self.raw_cache_bytes:
+            return None
+        try:
+            with open("/proc/meminfo") as meminfo:
+                available = next((int(row.split()[1]) * 1024 for row in meminfo if row.startswith("MemAvailable:")), 0)
+            if available < self.memory_reserve_bytes + allocated:
+                return None
+            file = tempfile.TemporaryFile(dir="/dev/shm")
+            try:
+                os.posix_fallocate(file.fileno(), 0, size)
+            except OSError:
+                file.close()
+                raise
+        except OSError:
+            return None
+        self.raw_files.append((weakref.ref(file), allocated))
+        return file
 
     async def upstream(self, role):
         port = self.upstream_delta_port if role in (b"D", b"Z") else self.upstream_port
@@ -169,8 +199,11 @@ class CollectorRelay:
         if not 0 < size <= MAX_SIZE or not 0 < wire_size <= MAX_SIZE or delta not in (0, 1):
             raise ValueError("Invalid weight frame")
         started = time.monotonic()
-        data = (await WeightFile.receive(reader, wire_size, self.cache_dir) if self.cache_dir is not None
-                else await reader.readexactly(wire_size))
+        if self.cache_dir is None:
+            data = await reader.readexactly(wire_size)
+        else:
+            file = self.raw_file(wire_size) if role == b"W" else None
+            data = await WeightFile.receive(reader, wire_size, self.cache_dir, file=file)
         if role in (b"D", b"Z"):
             codec = "zstd" if role == b"Z" else "zlib"
             def reconstruct():
@@ -287,8 +320,10 @@ class CollectorRelay:
                 pumps = [asyncio.create_task(copy_stream(reader, upstream_writer)),
                          asyncio.create_task(copy_stream(upstream_reader, writer))]
                 await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
-        except (OSError, EOFError, asyncio.TimeoutError):
-            pass
+        except (OSError, EOFError, asyncio.TimeoutError) as exc:
+            # asyncio's reader retains the transport error. Its traceback otherwise
+            # keeps this handler's last_sent and any interrupted transfer alive.
+            exc.__traceback__ = None
         finally:
             for task in pumps:
                 task.cancel()
@@ -310,7 +345,8 @@ async def run(args):
     if len(token) != 32:
         raise ValueError("Expected a 32-byte bridge token")
     relay = CollectorRelay(args.upstream_port, token, args.upstream_delta_port, args.cache_dir, args.max_weight_transfers,
-                           upstream_weight_codec=args.upstream_weight_codec)
+                           upstream_weight_codec=args.upstream_weight_codec, raw_cache_bytes=args.raw_cache_mib << 20,
+                           memory_reserve_bytes=args.memory_reserve_mib << 20)
     async with await asyncio.start_server(relay.serve, "127.0.0.1", args.listen_port) as server:
         pull = asyncio.create_task(relay.pull_weights())
         try:
@@ -330,6 +366,10 @@ if __name__ == "__main__":
     parser.add_argument("--listen-port", type=int, required=True)
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--cache-dir", type=Path, help="Keep weight history and encoded transfers in temporary files on this disk")
+    parser.add_argument("--raw-cache-mib", type=int, default=0,
+                        help="Total tmpfs allowance for uncompressed upstream W frames, with disk fallback")
+    parser.add_argument("--memory-reserve-mib", type=int, default=0,
+                        help="Host MemAvailable to leave free before reserving a raw frame in tmpfs")
     parser.add_argument("--max-weight-transfers", type=int, default=0,
                         help="Maximum concurrent weight responses on this link (0 allows all clients)")
     asyncio.run(run(parser.parse_args()))

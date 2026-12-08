@@ -22,10 +22,11 @@ ASSESSMENT_BANK = "data/downfall-assessment.json.gz"
 _PREFIX = "SHADOWVERSEBYDMOD_ENCOUNTER_DOWNFALL_"
 # The three pools in DownfallBossMapPatch. The four slots use distinct professions.
 BOSSES_BY_ACT = tuple(tuple(f"{_PREFIX}{name}_ENCOUNTER" for name in names) for names in (
-    ("RUNE_SPELLBOOST", "ROYAL_ACT_ONE", "NIGHTMARE_LOVERS", "PORTAL_ARTIFACT_ACT_ONE", "DRAGON_NINE"),
-    ("RUNE_EARTH", "ROYAL_ACT_TWO", "NIGHTMARE_EVOLUTION", "PORTAL_DESTRUCTION", "DRAGON_STORM"),
+    ("RUNE_SPELLBOOST", "ROYAL_ACT_ONE", "NIGHTMARE_LOVERS", "PORTAL_ARTIFACT_ACT_ONE", "DRAGON_NINE", "FOREST_ROACH", "HAVEN_CONTROL"),
+    ("RUNE_EARTH", "ROYAL_ACT_TWO", "NIGHTMARE_EVOLUTION", "PORTAL_DESTRUCTION", "DRAGON_STORM", "FOREST_TEMPO", "HAVEN_WARD"),
     ("RUNE_CRYSTAL", "RUNE_MYSTERIAN", "ROYAL_ACT_THREE", "ROYAL_ENHANCE", "NIGHTMARE_ENTWINING",
-     "NIGHTMARE_MIDRANGE", "PORTAL_PUPPET", "PORTAL_ARTIFACT", "DRAGON_RAMP", "DRAGON_PHOENIX"),
+     "NIGHTMARE_MIDRANGE", "PORTAL_PUPPET", "PORTAL_ARTIFACT", "DRAGON_RAMP", "DRAGON_PHOENIX",
+     "FOREST_DUST", "FOREST_EVOLUTION", "HAVEN_CREST", "HAVEN_AMULET"),
 ))
 ACT_OF = {boss: act for act, bosses in enumerate(BOSSES_BY_ACT) for boss in bosses}
 
@@ -159,7 +160,7 @@ class DownfallPractice:
         self.rng, self.rank, self.chain_fraction = rng, rank, chain_fraction
         self.singles = []
 
-    def sample(self):
+    def sample(self, boss_pools=None):
         if self.chain_fraction and self.rng.random() < self.chain_fraction:
             bosses = BOSSES_BY_ACT[2]
             encounter = str(self.rng.choice(bosses))
@@ -171,6 +172,12 @@ class DownfallPractice:
             following = None
         roots = self.roots[ACT_OF[encounter]]
         seed = f"DWF-TRAIN-{self.rank}-{int(self.rng.integers(1 << 62))}"
+        if boss_pools is not None:
+            matches = [entry for entry in boss_pools[ACT_OF[encounter]]
+                       if entry["encounter"] == encounter and not entry.get("second")]
+            if matches:
+                entry = matches[int(self.rng.integers(len(matches)))]
+                return combat_spec(dict(act=entry["act"], player_snapshot=entry["snap"]), encounter, seed, following)
         return combat_spec(roots[int(self.rng.integers(len(roots)))], encounter, seed, following)
 
 
@@ -193,6 +200,11 @@ def assessment_cases(path, train_path):
     all_encounter_seeds = set()
     all_root_hashes = set()
     all_source_seeds = set()
+    current = set(ACT_OF)
+    legacy = {boss for boss in current if profession(boss) not in {"FOREST", "HAVEN"}}
+    bank_bosses = {row["encounter"] for row in bank["rounds"][0] if not row.get("next_encounter")}
+    if bank_bosses not in (current, legacy):
+        raise ValueError("Unknown Downfall assessment boss pool")
     for rows in bank["rounds"]:
         singles = Counter()
         root_hashes, source_seeds = set(), set()
@@ -213,10 +225,10 @@ def assessment_cases(path, train_path):
             seen.add(seed)
             root_hashes.add(h)
             source_seeds.add(source)
-        if (set(singles) != set(ACT_OF) or set(singles.values()) != {10}
+        if (set(singles) != bank_bosses or set(singles.values()) != {10}
                 or root_hashes & all_root_hashes or source_seeds & all_source_seeds):
             raise ValueError("Each Downfall assessment round must have ten independent singles per encounter")
-        for encounter in ACT_OF:
+        for encounter in bank_bosses:
             cases = [row for row in rows if row["encounter"] == encounter and not row.get("next_encounter")]
             if len({row["root"]["source_seed"] for row in cases}) != 10:
                 raise ValueError("Each tested encounter needs ten distinct player roots per round")

@@ -13,6 +13,31 @@ def test_native_whistle_stun_preserves_hand_and_exposes_aura_only_damage(engine)
     stun_cases(engine, engine.vocab())
 
 
+@pytest.mark.parametrize("encounter,act,end_turns,minion,damage", [
+    ("ROYAL_ACT_ONE", 0, 6, "SOLDIER", [7, 7, 10, 10]),
+    ("PORTAL_PUPPET", 2, 0, "PORTAL_LLOYD", [3]),
+])
+def test_soldier_single_hit_matches_displayed_damage(engine, encounter, act, end_turns, minion, damage):
+    obs = engine.reset_combat(setup(encounter, act, "DWF-DEV-SOLDIER-DISPLAY-" + encounter, "DEFEND_IRONCLAD", 24))
+    for _ in range(end_turns):
+        end, = (i for i, kind in enumerate(obs.cand_ints[:, 0]) if kind == ActionKind.END_TURN)
+        obs = engine.step(end)
+    ident = engine.vocab().index("MONSTER.SHADOWVERSEBYDMOD_MONSTER_DOWNFALL_" + minion)
+    totals = []
+    for i, (kind, model, *_) in enumerate(obs.tok_ints):
+        if kind != TokenKind.CREATURE or model != ident:
+            continue
+        single, hits, total = obs.tok_feats[i, 6:9]
+        assert (single, hits) == (total, 1)
+        moves = [obs.tok_feats[j] for j, (k, _, _, owner, _) in enumerate(obs.tok_ints)
+                 if k == TokenKind.MOVE and owner == i and obs.tok_feats[j, 0] == 0]
+        move, = moves
+        assert tuple(move[4:7]) == (1, total, total)
+        assert tuple(move[22:25]) == (total, 1, total)
+        totals.append(total)
+    assert sorted(totals) == damage
+
+
 def power_public_values(obs, vocab, power, owner_zone):
     name = f"POWER.SHADOWVERSEBYDMOD_POWER_DOWNFALL_{power}_POWER"
     rows = [obs.tok_feats[i] for i, (kind, ident, zone, owner, _) in enumerate(obs.tok_ints)

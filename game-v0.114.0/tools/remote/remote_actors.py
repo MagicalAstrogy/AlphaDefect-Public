@@ -84,7 +84,7 @@ def main() -> None:
     if a.actor_threads is not None:
         cfg.actor_threads = a.actor_threads
     token = load_token(a.token_file)
-    native_revision = trajectory_revision() if cfg.downfall_full_run or a.verify_native_revision else None
+    native_revision = trajectory_revision(cfg) if cfg.downfall_full_run or a.verify_native_revision else None
     shm = Path("/dev/shm") if Path("/dev/shm").exists() else run_dir
     weights = Path(a.weights) if a.weights else shm / "sts2rl_remote.pt"
     stop_t = threading.Event()

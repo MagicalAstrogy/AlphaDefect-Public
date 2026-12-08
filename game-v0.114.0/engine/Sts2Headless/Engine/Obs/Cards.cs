@@ -126,6 +126,7 @@ public sealed partial class Observation
         Emit(kind == TokenKind.Card ? c : null, kind, Vocab.Id(c), zone, -1, Vocab.Id(c.Enchantment));
         // 版本 13：卡牌的苦痛另记一条能力记录（词表 ID 为苦痛，0 层数，1 是减益），所属记录为这张牌：和生物的能力一样加到所属记录上
         int cardTok = NumTokens - 1;
+        if (V30 && inHand && HeadlessRun.ShadowverseBossesEnabled) AddSalvationPosition(c, cardTok);
         if (c.Affliction is { } af)
         {
             Begin(); _f[0] = af.Amount; _f[1] = 1;

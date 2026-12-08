@@ -3,7 +3,9 @@ import contextlib
 import hashlib
 import os
 import struct
+import weakref
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -133,3 +135,81 @@ def test_disk_decoder_checks_size_and_end_of_stream(tmp_path):
         else:
             with pytest.raises(ValueError):
                 payload.unpack(size, digest, False, None)
+
+
+@pytest.mark.skipif(not Path("/dev/shm").is_dir() or not Path("/proc/meminfo").is_file(),
+                    reason="Linux tmpfs cache")
+def test_raw_cache_bounds_live_readers_and_preserves_weight_frames(tmp_path, monkeypatch):
+    size = os.sysconf("SC_PAGE_SIZE") + 3
+    relay = CollectorRelay(0, bytes(32), cache_dir=tmp_path, raw_cache_bytes=2 * (size - 3))
+    data = os.urandom(size)
+    class Writer:
+        def write(self, packet):
+            assert packet == struct.pack("<q", -1)
+        async def drain(self):
+            pass
+
+    async def receive():
+        reader = asyncio.StreamReader()
+        reader.feed_data(struct.pack("<qQ", 7, size) + data)
+        reader.feed_eof()
+        version, digest, payload = await relay.receive_weights(reader, Writer(), b"W", -1)
+        assert version == 7 and digest == hashlib.sha256(data).digest()
+        assert payload.read_at(0, size) == data
+        return payload
+
+    def on_tmpfs(payload):
+        return os.readlink(f"/proc/self/fd/{payload.file.fileno()}").startswith("/dev/shm/")
+
+    pinned = asyncio.run(receive())
+    assert on_tmpfs(pinned)
+    assert not on_tmpfs(asyncio.run(receive()))
+
+    _, packed = pinned.pack(None)
+    assert not on_tmpfs(packed) and zlib.decompress(packed.read_at(0, len(packed))) == data
+    del pinned
+    assert on_tmpfs(asyncio.run(receive()))
+    relay.memory_reserve_bytes = 1 << 60
+    assert not on_tmpfs(asyncio.run(receive()))
+    relay.memory_reserve_bytes = 0
+    def full(*args):
+        raise OSError("tmpfs exhausted")
+    monkeypatch.setattr(os, "posix_fallocate", full)
+    assert not on_tmpfs(asyncio.run(receive()))
+
+
+def test_reset_reader_releases_previous_weight_while_error_is_retained(tmp_path):
+    token = bytes(32)
+    relay = CollectorRelay(0, token, cache_dir=tmp_path)
+    payload = WeightFile(tmp_path)
+    payload.write(b"policy")
+    payload.file.flush()
+    ref = weakref.ref(payload)
+    digest = payload.digest()
+    relay.latest = 7, payload
+    relay.recent[7] = digest, payload
+    del payload
+
+    async def exercise():
+        incoming = asyncio.StreamReader()
+        incoming.feed_data(token + b"D" + REQUEST.pack(-1, bytes(32)))
+        error = ConnectionResetError("client disconnected")
+
+        class Writer:
+            def write(self, packet):
+                pass
+
+            async def drain(self):
+                relay.latest = -1, b""
+                relay.recent.clear()
+                relay.packed.clear()
+                incoming.set_exception(error)
+
+            def close(self):
+                pass
+
+        await relay.serve(incoming, Writer())
+        # The transport may keep this error for other readers after the handler exits.
+        assert incoming.exception() is error and ref() is None
+
+    asyncio.run(exercise())

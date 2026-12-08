@@ -24,6 +24,7 @@ import traceback
 from collections import Counter, deque
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -47,6 +48,12 @@ from . import winprob_online
 from .value_probe import ActorProbe, reward_event
 
 MODE_COMBAT, MODE_RUN = 0, 1
+
+
+class _SentObservation(NamedTuple):
+    """已提交的整局观测只需保留卡住日志的决策类型和通关余血奖励用的血量。"""
+    decision: DecisionKind
+    hp: int
 
 
 class Trajectory:
@@ -411,6 +418,39 @@ def hp_potential(cfg, hp: float, max_hp: float, max_hp0: float) -> float:
     return cfg.run_hp_shaping * max_hp / max_hp0 * (x + cfg.hp_concavity * x * (1.0 - x))
 
 
+def boss_end_hp_cost(cfg, hp: float, max_hp: float) -> float:
+    """Cost of surviving a boss with health above 30%, prorated per ten percentage points."""
+    tenths = min(10.0, 10.0 * hp / max(1.0, max_hp))
+    return cfg.boss_end_hp_penalty * max(0.0, tenths - 3.0)
+
+
+def settle_run_boss(cfg, t, o) -> None:
+    cost = boss_end_hp_cost(cfg, o.hp, o.max_hp)
+    if cost:
+        t.rewards[-1] -= cost
+        reward_event(t, "boss_end_hp", -cost)
+    act, _, enc = t.cb_key.split(":", 2)
+    t.bosses.append([f"{act}:{enc}", not o.done or o.victory])
+    # 第三幕（A10 连打两个 Boss）打赢第一个、局还没结束：里程碑奖励（2026-10-26 起，默认 0）
+    if act != "2" or o.done:
+        return
+    if t.boss_route is None:
+        first = sum(b[0].startswith("2:") for b in t.bosses) == 1
+    else:
+        first = len(t.fought_bosses) == 3 and t.fought_bosses[-1] == enc == t.boss_route[2][0]
+    if first:
+        ms = milestone_scale(cfg, t.version); t.ms_full += cfg.act3_boss_reward
+        t.rewards[-1] += ms * cfg.act3_boss_reward
+        reward_event(t, "boss3_first", ms * cfg.act3_boss_reward)
+        # 第三幕中途余血奖励（config.boss3_hp_coef，铁甲战士决策记录第 25 条）：按进第二个 Boss 时“不加血时还剩几成血”给
+        if cfg.boss3_hp_coef:
+            bh = int((getattr(t, "req", None) or {}).get("bonus_hp", 0))
+            frac = min(1.0, max(0.0, (int(o.hp) - bh) / max(1, int(o.max_hp) - bh)))
+            t.rewards[-1] += cfg.boss3_hp_coef * frac
+            reward_event(t, "boss3_hp", cfg.boss3_hp_coef * frac)
+            t.choices["BOSS3_HP:n"] += 1; t.choices["BOSS3_HP:hp"] += int(o.hp); t.choices["BOSS3_HP:frac"] += frac
+
+
 def relics_held(o) -> int:
     return int(((o.tok_ints[:, 0] == TokenKind.RELIC) & (o.tok_ints[:, 2] == Zone.ALLY)).sum())
 
@@ -432,8 +472,10 @@ def deck_potential(cfg, o) -> float:
     """牌组势能：超出当前层上限的牌数受罚，已升级的卡、稀有卡加分（只在战斗外算：牌组区域只在战斗外输出）。"""
     g = o.tok_ints[:, 0] == TokenKind.GLOBAL
     size = float(o.tok_feats[g, 12][0]) if g.any() else 0.0
-    ref = deck_size_ref(cfg.character)
-    limit = ref[min(int(o.floor), len(ref) - 1)] + cfg.deck_size_margin
+    limit = cfg.deck_size_limit
+    if not limit:
+        ref = deck_size_ref(cfg.character)
+        limit = ref[min(int(o.floor), len(ref) - 1)] + cfg.deck_size_margin
     deck = (o.tok_ints[:, 0] == TokenKind.CARD) & (o.tok_ints[:, 2] == Zone.DECK)
     upgraded = int((o.tok_feats[deck, 3] > 0).sum())
     ids, mask = o.tok_ints[deck, 1], rare_mask()
@@ -546,7 +588,8 @@ def load_weights(net: PolicyValueNet, path: str, current: int, wp: dict | None =
         load_state(net, blob["ema_state"] if use_ema and blob.get("ema_state") else blob["state"])
         # 胜率势能的模型与系数（决策记录 189）：wp 为 {"net", "coef", "device"}，随权重一起换
         if wp is not None and blob.get("winprob"):
-            if wp.get("net") is None:
+            if (wp.get("net") is None
+                    or wp["net"].emb.weight.shape != blob["winprob"]["model"]["emb.weight"].shape):
                 wp["net"] = winprob_online.build(blob["winprob"]["args"]).to(wp["device"]).eval()
             wp["net"].load_state_dict(blob["winprob"]["model"])
             wp["coef"] = float(blob.get("wp_coef", 0.0))
@@ -733,7 +776,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             print(f"采集进程 {rank} 读入专项题目 {len(items)} 道", flush=True)
     # 引擎的标准错误（卡住原因、异常堆栈）写到运行目录，便于事后查
     env = VecEnv(n, log=open(os.path.join(cfg.run_dir, "engine.log"), "ab"), engine=cfg.engine,
-                 recycle_anon_mib=int(os.environ.get("STS2_ACTOR_ENGINE_RECYCLE_MIB", "0")))
+                 recycle_anon_mib=int(os.environ.get("STS2_ACTOR_ENGINE_RECYCLE_MIB", "0")),
+                 trim_anon_mib=int(os.environ.get("STS2_ACTOR_ENGINE_TRIM_MIB", "0")))
     trajs: list[Trajectory | None] = [None] * n
     ready_obs: dict[int, object] = {}
     # 运气校正（config.luck_cv）：在途的推演 {引擎下标: 状态}；推演都回来、真实那一步也回来的，等下一次凑批时一起算价值
@@ -749,8 +793,11 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
         bosses = bool(policy_stage)
         focused = policy_stage.get("kind") == FOCUS_KIND
         whole_run = policy_stage.get("kind") == RUN_KIND
+        practice = policy_stage.get("boss_practice") if whole_run else None
+        if practice:
+            focused = i >= max(1, round(n * practice["run_fraction"]))
         pools, act_pools = pools_for(bosses)
-        if whole_run or (i < n_run and not focused):
+        if not focused and (whole_run or i < n_run):
             if whole_run:
                 if not is_forestcraft(cfg.character) or cfg.skip_easy or cfg.train_bonus_hp:
                     raise ValueError("Downfall whole runs require Forestcraft and native fights and health")
@@ -771,6 +818,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 req["shadowverse_bosses"] = True
             if whole_run:
                 req.update(whole_run_request(spec["seed"]))
+                req["fixed_boss_hands"] = cfg.fixed_boss_hands
                 ep_arch, arch_kind = list(FORESTCRAFT_INITIAL_4), "static"
             else:
                 req.update(bonus_flags)         # 训练加血（铁甲战士决策记录第 24 条），关闭时为空
@@ -811,10 +859,12 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             if focused:
                 if downfall is None:
                     bank = data_path(cfg.downfall_combat_bank or TRAINING_BANK)
-                    if file_sha256(bank) != policy_stage["training_bank_sha256"]:
+                    settings = practice or policy_stage
+                    if file_sha256(bank) != settings["training_bank_sha256"]:
                         raise ValueError("Actor's Downfall training bank differs from the learner's")
-                    downfall = DownfallPractice(bank, rng, rank, policy_stage["chain_fraction"])
-                spec = downfall.sample()
+                    downfall = DownfallPractice(bank, rng, rank, settings["chain_fraction"])
+                spec = downfall.sample(pools.boss if practice else None)
+                spec["fixed_boss_hands"] = cfg.fixed_boss_hands
             elif chain["path"]:
                 chain_reload()
                 choices = [it for it in chain["items"] if it["_boss_mode"] == bosses]
@@ -992,20 +1042,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                                     left_pots[int(v)] -= 1
                                 t.choices["SKIP_POT_N"] += 1; t.choices["SKIP_POT_P"] += float(q); t.choices["SKIP_POT_Y"] += int(not kept)
                 if t.room == "Boss" and not o.stuck:
-                    act, _, enc = t.cb_key.split(":", 2)
-                    t.bosses.append([f"{act}:{enc}", not o.done or o.victory])
-                    # 第三幕（A10 连打两个 Boss）打赢第一个、局还没结束：里程碑奖励（2026-10-26 起，默认 0）
-                    if act == "2" and not o.done and sum(1 for b in t.bosses if b[0].startswith("2:")) == 1:
-                        ms = milestone_scale(cfg, t.version); t.ms_full += cfg.act3_boss_reward
-                        t.rewards[-1] += ms * cfg.act3_boss_reward
-                        reward_event(t, "boss3_first", ms * cfg.act3_boss_reward)
-                        # 第三幕中途余血奖励（config.boss3_hp_coef，铁甲战士决策记录第 25 条）：按进第二个 Boss 时“不加血时还剩几成血”给
-                        if cfg.boss3_hp_coef:
-                            bh = int((getattr(t, "req", None) or {}).get("bonus_hp", 0))
-                            frac = min(1.0, max(0.0, (int(o.hp) - bh) / max(1, int(o.max_hp) - bh)))
-                            t.rewards[-1] += cfg.boss3_hp_coef * frac
-                            reward_event(t, "boss3_hp", cfg.boss3_hp_coef * frac)
-                            t.choices["BOSS3_HP:n"] += 1; t.choices["BOSS3_HP:hp"] += int(o.hp); t.choices["BOSS3_HP:frac"] += frac
+                    settle_run_boss(cfg, t, o)
                 if t.room != "Boss":
                     r = cfg.combat_dmg_coef * max(0, t.cb_hp - o.hp) / max(1, t.cb_max)
                     t.rewards[-1] -= r; t.dmg_shaped -= r
@@ -1132,15 +1169,22 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                         logits, values, z = net.forward_phi(batch)
                     values_cv = values[len(ids) + len(views):].float().cpu().numpy() if cvo else None
                     logits, values = logits[:len(ids)], values[:len(ids)]
-                    dist = torch.distributions.Categorical(logits=logits, validate_args=False if cuda_inference else None)
-                    acts = dist.sample()
+                    if cuda_inference is None:
+                        dist = torch.distributions.Categorical(logits=logits)
+                        acts = dist.sample()
+                    else:
+                        # An exponential race samples the same categorical distribution in one pass.
+                        log_probs = logits.float().log_softmax(-1)
+                        noise = torch.empty_like(log_probs).exponential_()
+                        acts = (log_probs.exp() / noise).argmax(-1)
                     if cfg.combat_greedy:       # 只训局外（决策记录 267）：整局里的战斗取概率最大的动作，局外照常采样
                         gm = torch.tensor([trajs[i].mode == MODE_RUN and not is_macro(o) for i, o in zip(ids, obs)], device=logits.device)
                         acts = torch.where(gm, logits.argmax(-1), acts)
                     if cfg.macro_greedy:        # 战斗阶段（决策记录 270）：整局里的局外决策取概率最大的动作，战斗照常采样
                         gm = torch.tensor([trajs[i].mode == MODE_RUN and is_macro(o) for i, o in zip(ids, obs)], device=logits.device)
                         acts = torch.where(gm, logits.argmax(-1), acts)
-                    logp = dist.log_prob(acts)
+                    logp = (dist.log_prob(acts) if cuda_inference is None else
+                            log_probs.gather(1, acts[:, None]).squeeze(1))
                 lsm = None
                 if cuda_inference is None:
                     acts, logp, values = acts.cpu().numpy(), logp.cpu().numpy(), values.cpu().numpy()
@@ -1150,7 +1194,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                     need_distribution = any(mode == MODE_RUN and ((need_macro and is_macro(o)) or
                                             (need_combat and o.in_combat)) for mode, o in zip(modes, obs))
                     with torch.no_grad():
-                        output = cuda_inference.readback(acts, logp, values, logits, return_distribution=need_distribution)
+                        output = cuda_inference.readback(acts, logp, values, logits, return_distribution=need_distribution,
+                                                        log_probs=log_probs)
                     # Decode ready pipes while the action batch is in flight. Apply replies on the
                     # next turn so resets, exploration and trajectory accounting remain ordered.
                     if env.pending:
@@ -1476,33 +1521,45 @@ def _put(out_queue, item) -> None:
                 return
 
 
-def combat_aux_labels(obs: list, after) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """战斗短程辅助头的标签（决策记录 261）：逐步 [有没有标签, 本场战斗打赢没有, 从这一步到本场结束还要掉的血 / 这一步的最大生命]。
-    一场战斗 = 连续的战斗中的步（头部 11），层数（7）或连打的第几场（23）变了另算一场；这场之后的下一步（没有就是 after：
-    整局分段送出时为这一段之后的选路线帧，对局结束时为终局帧）已结束且没赢就是打输，结束血量记 0，否则取下一步的血量。
-    整局每段都从选路线开始、在选路线之前送出，一场战斗不会跨段；下一步不明（卡住、缺血量）的那场不给标签。"""
+def combat_aux_labels(obs: list, after, header=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Label each contiguous native fight with its result and remaining HP loss."""
     n = len(obs)
-    m = np.zeros(n, bool); win = np.zeros(n, np.float32); hp = np.zeros(n, np.float32)
+    mask = np.zeros(n, bool)
+    wins = np.zeros(n, np.float32)
+    loss = np.zeros(n, np.float32)
+    if n == 0:
+        return mask, wins, loss
 
-    def h(o, i: int) -> int:
-        hd = getattr(o, "header", None)
-        return int(hd[i]) if hd is not None and len(hd) > i else 0
-    i = 0
-    while i < n:
-        if not h(obs[i], 11):
-            i += 1; continue
-        key = (h(obs[i], 7), h(obs[i], 23)); j = i
-        while j + 1 < n and h(obs[j + 1], 11) and (h(obs[j + 1], 7), h(obs[j + 1], 23)) == key:
-            j += 1
-        nxt = obs[j + 1] if j + 1 < n else after
-        if nxt is not None and not getattr(nxt, "stuck", False) and getattr(nxt, "hp", None) is not None:
-            lost = bool(getattr(nxt, "done", False)) and not bool(getattr(nxt, "victory", False))
-            end = 0 if lost else int(nxt.hp)
-            for k in range(i, j + 1):
-                m[k] = True; win[k] = 0.0 if lost else 1.0
-                hp[k] = float(np.clip((int(obs[k].hp) - end) / max(int(obs[k].max_hp), 1), -1.0, 1.0))
-        i = j + 1
-    return m, win, hp
+    if header is None:
+        # Standalone callers may supply observations from an older protocol.
+        def column(index):
+            return np.array([o.header[index] if getattr(o, "header", None) is not None
+                             and len(o.header) > index else 0 for o in obs])
+        combat, floor, stage = column(11) != 0, column(7), column(23)
+    else:
+        combat = header[:, 11] != 0
+        floor = header[:, 7]
+        stage = header[:, 23] if header.shape[1] > 23 else np.zeros(n, np.int32)
+
+    same_fight = combat[1:] & combat[:-1] & (floor[1:] == floor[:-1]) & (stage[1:] == stage[:-1])
+    starts = np.flatnonzero(combat & np.r_[True, ~same_fight])
+    stops = np.flatnonzero(combat & np.r_[~same_fight, True]) + 1
+    for start, stop in zip(starts, stops):
+        nxt = obs[stop] if stop < n else after
+        if nxt is None or getattr(nxt, "stuck", False) or getattr(nxt, "hp", None) is None:
+            continue
+        lost = bool(getattr(nxt, "done", False)) and not bool(getattr(nxt, "victory", False))
+        end_hp = 0 if lost else int(nxt.hp)
+        if header is None:
+            hp = np.array([int(o.hp) for o in obs[start:stop]], dtype=np.float64)
+            max_hp = np.array([int(o.max_hp) for o in obs[start:stop]])
+        else:
+            hp = header[start:stop, 8].astype(np.float64)
+            max_hp = header[start:stop, 9]
+        mask[start:stop] = True
+        wins[start:stop] = float(not lost)
+        loss[start:stop] = np.clip((hp - end_hp) / np.maximum(max_hp, 1), -1., 1.)
+    return mask, wins, loss
 
 
 def _enemy_left(o) -> float:
@@ -1610,19 +1667,21 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
     """还没送出的那一段（t.seg0 起）的逐步数据；boot 为这一段之后下一步的价值（局末为 0），学习端算优势时自举用。
     after 为这一段之后的那一帧（分段时的选路线帧、局末的终局帧），算战斗辅助头的标签用。"""
     s = t.seg0
-    aux_m, aux_win, aux_hp = combat_aux_labels(t.obs[s:], after)
+    frames = t.obs[s:]
+    ragged = Ragged.from_obs(frames, np.full(len(frames), t.mode))
+    aux_m, aux_win, aux_hp = combat_aux_labels(frames, after, ragged.header)
     co = {}
     if _FH_LABELS[0]:       # 候选未来读数头的标签（愚者决策记录第 25 条）
-        fm, fy = future_labels(t.obs[s:], t.values[s:], t.rewards[s:], boot, after, _FH_LABELS[0])
+        fm, fy = future_labels(frames, t.values[s:], t.rewards[s:], boot, after, _FH_LABELS[0])
         co = {"fh_m": fm, "fh_y": fy}
     if _CO_LABELS[0] and t.mode == MODE_RUN:     # 跳过稳赢战斗的结果头的标签（只用整局里的战斗）
-        cm, ch, cv, cy = co_labels(t.obs[s:], after)
+        cm, ch, cv, cy = co_labels(frames, after)
         co = {**co, "co_m": cm, "co_hp": ch, "co_vid": cv, "co_y": cy}
     stage = {key: True for key in ("shadowverse_bosses", "downfall_combat") if (t.req or {}).get(key)}
     if (t.req or {}).get(RUN_KIND):
         stage.update({RUN_KIND: True, "shadowverse_boss_route": t.boss_route, "run_seed": t.spec["seed"]})
-    return {**co, **stage, "aux_m": aux_m, "aux_win": aux_win, "aux_hp": aux_hp, "mode": t.mode, "macro": np.array([t.mode == MODE_RUN and is_macro(o) for o in t.obs[s:]], bool),
-            "phi": np.array(t.phi[s:], np.float32), "ragged": Ragged.from_obs(t.obs[s:], np.full(len(t.obs) - s, t.mode)),
+    return {**co, **stage, "aux_m": aux_m, "aux_win": aux_win, "aux_hp": aux_hp, "mode": t.mode, "macro": np.array([t.mode == MODE_RUN and is_macro(o) for o in frames], bool),
+            "phi": np.array(t.phi[s:], np.float32), "ragged": ragged,
             "actions": np.array(t.actions[s:], np.int64), "logp": np.array(t.logp[s:], np.float32),
             "logp_mu": np.array(t.logp_mu[s:], np.float32), "forced": np.array(t.forced[s:], bool), "anc": np.array(t.anc[s:], bool),
             "det": np.array(t.det[s:], bool),
@@ -1639,6 +1698,9 @@ def send_segment(t: Trajectory, boot: float, out_queue, rank: int, after=None) -
     _put(out_queue, ("traj", rank, {**_steps(t, boot, after), "segment": True, "version": t.version}))
     if t.probe:
         t.probe["segments"].append({"start": t.seg0, "end": len(t.obs), "boot": float(boot), "terminal": False})
+    if t.mode == MODE_RUN and not (t.probe and t.probe["selected"]):
+        # _steps 已将这一段复制进 Ragged；抽中的价值诊断在局末仍要读取完整帧。
+        t.obs[t.seg0:] = [_SentObservation(o.decision, o.hp) for o in t.obs[t.seg0:]]
     t.seg0 = len(t.obs)
     t.seg_fill = 0
 

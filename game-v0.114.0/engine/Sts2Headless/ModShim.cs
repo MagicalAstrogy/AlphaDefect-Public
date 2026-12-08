@@ -92,6 +92,7 @@ public static class ModShim
     public static void InstallAfterMods()
     {
         AlbertaCalamityAction.Install();
+        FixedBossHands.Install(H);
         // The game fires DeferredInitializationCompletedEvent from its UI startup.
         // A headless run skips that event; install the same card-limit rewrites before play.
         var ritsu = typeof(STS2RitsuLib.Combat.HandSize.MaxHandSizeCalculator).Assembly;

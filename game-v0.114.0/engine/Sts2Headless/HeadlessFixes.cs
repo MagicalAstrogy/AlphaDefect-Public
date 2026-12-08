@@ -23,6 +23,7 @@ public static class HeadlessFixes
 {
     public static void Install(Harmony h)
     {
+        CombatResolutionFixes.Install(h);
         // 可取消的选牌：选牌器接口只有 min/max，把 CardSelectorPrefs.Cancelable 带过去（NDeckCardSelectScreen 等的关闭按钮）。
         // 选牌器在命令的第一个 await 之前同步调用，所以前缀设、终结器清是准确的；之后才调用选牌器的命令退回到不可取消。
         foreach (var m in typeof(CardSelectCmd).GetMethods(BindingFlags.Public | BindingFlags.Static)

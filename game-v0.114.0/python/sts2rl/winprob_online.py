@@ -121,6 +121,22 @@ def build(args: dict | None = None) -> WinProb:
     return WinProb(**a)
 
 
+def build_for_training(vocab_size: int, checkpoint: dict | None) -> WinProb:
+    """Cover the actor vocabulary while preserving predictions from a smaller checkpoint."""
+    if checkpoint is None:
+        return build({"vocab_size": vocab_size})
+    state = checkpoint["model"]
+    weight = state["emb.weight"]
+    size = max(vocab_size, weight.shape[0])
+    if size > weight.shape[0]:
+        # The old forward pass mapped every larger ID to its final embedding.
+        extra = weight[-1:].expand(size - weight.shape[0], -1)
+        state = {**state, "emb.weight": torch.cat((weight, extra))}
+    net = build({**(checkpoint.get("args") or {}), "vocab_size": size})
+    net.load_state_dict(state)
+    return net
+
+
 @torch.no_grad()
 def predict(net: WinProb, rows: list, device) -> np.ndarray:
     """通关概率。"""

@@ -58,6 +58,11 @@ def check_record(record, assessment, start):
         eligible.append(passed)
     if not all(eligible[:-1]) or record["qualified"] is not (len(rounds) == RUN_EXAM_ROUNDS and all(eligible)):
         raise ValueError("Whole-run qualification differs from the three-round rule")
+    settings = [r.get("evaluation_settings") for r in rounds if r["eligible"]]
+    if any(s is not None for s in settings):
+        if any(not isinstance(s, dict) or s != settings[0] or s.get("snapshot") != record["snapshot_sha256"]
+               or s.get("bank") != bank_sha for s in settings):
+            raise ValueError("Qualifying whole-run rounds used different evaluation inputs")
     return rounds
 
 

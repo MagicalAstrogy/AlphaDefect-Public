@@ -49,7 +49,7 @@ def load_token(path: str) -> bytes:
     return tok
 
 
-def trajectory_revision() -> str:
+def trajectory_revision(cfg=None) -> str:
     """Fingerprint the engine and the Shadowverse boss rules used by native actors."""
     from sts2env.env import DEFAULT_DLL, DEFAULT_GAME_DIR
 
@@ -61,8 +61,18 @@ def trajectory_revision() -> str:
         with expansion.open("rb") as mod:
             mod_digest = hashlib.file_digest(mod, "sha256").digest()
     except FileNotFoundError:
-        return engine_digest.hex()
-    return hashlib.sha256(b"sts2-shadowverse-trajectory-v1\0" + engine_digest + mod_digest).hexdigest()
+        native = engine_digest
+    else:
+        native = hashlib.sha256(b"sts2-shadowverse-trajectory-v1\0" + engine_digest + mod_digest).digest()
+    # Remote collectors can learn the Downfall stage from weights after their handshake.
+    if cfg is not None and getattr(cfg, "fixed_boss_hands", False):
+        native = hashlib.sha256(b"sts2-downfall-fixed-hands-v1\0" + native).digest()
+    if cfg is not None and cfg.relic_coef != 0.05:
+        native = hashlib.sha256(b"sts2-relic-reward-v1\0" + native + struct.pack("!d", cfg.relic_coef)).digest()
+    if cfg is None or not (cfg.deck_size_limit or cfg.boss_end_hp_penalty):
+        return native.hex()
+    factors = [cfg.run_hp_shaping, cfg.deck_size_limit, cfg.deck_over_coef, cfg.boss_end_hp_penalty, cfg.act3_boss_reward]
+    return hashlib.sha256(b"sts2-run-rewards-v1\0" + native + struct.pack("!5d", *factors)).hexdigest()
 
 
 # ---------------------------------------------------------------- 编码

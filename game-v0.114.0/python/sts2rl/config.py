@@ -51,6 +51,7 @@ class TrainConfig:
     downfall_assessment_bank: str = ""
     downfall_chain_fraction: float = 0.10
     downfall_full_run: bool = False
+    fixed_boss_hands: bool = True  # Training actors only. Official assessments use the Workshop deal.
     downfall_run_assessment_bank: str = ""
     # 规模（租用机上按 calibrate.py 的结果设置）
     actors: int = 2                 # 采集进程数
@@ -86,6 +87,7 @@ class TrainConfig:
     muon_momentum: float = 0.95
     muon_nesterov: bool = True
     muon_ns_steps: int = 5
+    muon_cuda_graph: bool = False  # Replay constant-rate Muon updates on CUDA.
     opt_warmup: int = 50           # 检查点不带优化器状态（模型扩容）时，学习率逐步升上去的更新次数
     ent_coef: float = 0.01
     # 局外决策（选路线、抓牌、事件、商店、休息处）的熵系数，其余步仍用 ent_coef（2026-10-25 起）。
@@ -132,6 +134,7 @@ class TrainConfig:
     # learner_compile 再对 PPO 小批循环里的前向套 torch.compile（dynamic=True，进程启动后第一遍多约 30 秒编译）。
     # 3090 上用 B 导出的真实数据离线测：两项合起来每遍快约 1.5–1.7 倍。默认关，与原实现完全一样
     learner_fast: bool = False
+    learner_varlen_flash: bool = False  # Use native BF16 variable-length attention on a supported packed CUDA learner.
     learner_fuse_token_sums: bool = False  # Fuse the ordered token feature additions on the packed CUDA learner.
     learner_compile: bool = False
     learner_high_priority_stream: bool = False
@@ -189,6 +192,7 @@ class TrainConfig:
     # 血量取打完第一个 Boss 后的第一帧（两个 Boss 之间没有别的决策，就是进第二个 Boss 时的血量）。0 为关闭。
     # 日志 run_choices 记 BOSS3_HP:n（场数）、BOSS3_HP:hp（血量合计）、BOSS3_HP:frac（比例合计）
     boss3_hp_coef: float = 0.0
+    boss_end_hp_penalty: float = 0.0  # Boss 结算时，超过 30% 的余血每十个百分点扣去此值，按比例折算
     # 血量塑形（第 9,400 版回退后起）：整局里血量每变化 1 点记 run_hp_shaping / 开局最大生命，记在导致变化的那一步。
     # 死亡时血量为 0，所以整局合计约为固定的 −run_hp_shaping，不改变最优策略，只把“掉血不好、回血好”提前告诉策略。
     # 跑偏那一段的评测里，牌数、遗物数都没变，到第一幕 Boss 时的血量从 0.82 掉到 0.69，第一幕 Boss 胜率随之从 0.76 掉到 0.60
@@ -212,6 +216,7 @@ class TrainConfig:
     # 主线 B 上升级（第 158 条）、稀有卡早已设为 0；牌组超限惩罚 deck_over_coef 0.03 → 0（第 68,850 版起，决策记录 174，用户：“取消卡组大小奖惩”），
     # 牌组势能从此恒为 0。这里的默认值不变，改动在 B 的 train_config.json
     deck_over_coef: float = 0.03
+    deck_size_limit: int = 0        # 固定牌数上限；0 表示按角色和楼层计算
     deck_size_margin: float = 2.0
     upgrade_coef: float = 0.04
     # 战损、药水与遗物（2026-10-25 起，用户决定）：整局里
@@ -600,6 +605,8 @@ class TrainConfig:
             cfg.model.n_zones = 19
         if is_forestcraft(cfg.character):
             cfg.run_dir = "runs/forestcraft"
+            cfg.relic_coef = 0.0
+            cfg.deck_over_coef = 0.0
             cfg.rolling_archetypes = cfg.stop_on_archetype_mastery = True
             cfg.active_archetypes, cfg.archetype_queue, _ = default_archetype_plan(cfg.character)
             cfg.model.vocab_size = 8192
@@ -619,8 +626,8 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            if f.name == "shadowverse_boss_curriculum":
-                p.add_argument("--shadowverse-boss-curriculum", action=argparse.BooleanOptionalAction, default=None)
+            if f.name in ("shadowverse_boss_curriculum", "fixed_boss_hands"):
+                p.add_argument("--" + f.name.replace("_", "-"), action=argparse.BooleanOptionalAction, default=None)
                 continue
             p.add_argument("--" + f.name.replace("_", "-"), type=_arg_type(getattr(cfg, f.name)), default=None)
         for f in dataclasses.fields(ModelConfig):

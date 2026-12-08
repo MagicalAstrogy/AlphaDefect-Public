@@ -546,6 +546,9 @@ public sealed class RunSession : IDisposable
                 && error.Contains("DistributedDamageCmd.Attack(");
             bool expiredDazed = error.StartsWith("[ERROR] System.InvalidOperationException: Unable to create Dazed without an active combat.", StringComparison.Ordinal)
                 && origin.StartsWith("at shadowversebydmod.Scripts.Cards.CardCraft.Elfin.MoelleGloomyMaiden.OnPlay(", StringComparison.Ordinal);
+            // Exhausting a card can win the room before Fragrantwood resumes to create its Bounties.
+            bool expiredBountyGeneration = error.StartsWith("[ERROR] System.NullReferenceException:", StringComparison.Ordinal)
+                && origin.StartsWith("at shadowversebydmod.Scripts.Cards.CardCraft.Elfin.FragrantwoodWhispers.OnPlay(", StringComparison.Ordinal);
             bool expiredPoisonTargets = error.StartsWith(
                     "[ERROR] System.InvalidOperationException: Collection was modified; enumeration operation may not execute.", StringComparison.Ordinal)
                 && origin.StartsWith("at System.Linq.Enumerable.ListWhereIterator`1.MoveNext()", StringComparison.Ordinal)
@@ -559,7 +562,7 @@ public sealed class RunSession : IDisposable
             bool rewardCleanup = !CombatOnly && (returningAmulet || (allAfterWin && (expiredTargetList || expiredDazed || expiredPoisonTargets)));
             bool secondBossPending = _nextEncounter != null && IsVictory && Me.Creature.CurrentHp > 0
                 && !State.IsGameOver && Selector.Pending == null;
-            if (rewardCleanup || (allAfterWin && closedCombatHand && (!CombatOnly || secondBossPending)))
+            if (rewardCleanup || (allAfterWin && (closedCombatHand || expiredBountyGeneration) && (!CombatOnly || secondBossPending)))
             {
                 Console.Error.WriteLine($"[post-victory-error] {won.Encounter.Id.Entry} {GodotShim.LastError}");
                 _errorBase = GodotShim.ErrorTotal;

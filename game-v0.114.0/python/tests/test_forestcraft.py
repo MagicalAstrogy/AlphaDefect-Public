@@ -50,14 +50,24 @@ def hand_size(o):
     return np.count_nonzero((o.tok_ints[:, 0] == TokenKind.CARD) & (o.tok_ints[:, 2] == Zone.HAND))
 
 
-def test_actor_engine_recycles_only_on_new_episode():
+def test_actor_engine_memory_actions_only_on_new_episode(monkeypatch):
     from sts2env import VecEnv
     from sts2env.protocol import Obs
 
     if not Path("/proc/self/status").is_file():
         pytest.skip("Linux process memory accounting")
     limited, reference = VecEnv(1, recycle_anon_mib=1), VecEnv(1)
-    envs = (limited, reference)
+    trimmed = VecEnv(1, recycle_anon_mib=4096, trim_anon_mib=1)
+    envs = (limited, reference, trimmed)
+    reset_requests = []
+    command = trimmed.envs[0]._proc.command
+
+    def record_command(req):
+        if req.get("op") == "reset":
+            reset_requests.append(dict(req))
+        return command(req)
+
+    monkeypatch.setattr(trimmed.envs[0]._proc, "command", record_command)
 
     def receive():
         observations = []
@@ -66,7 +76,8 @@ def test_actor_engine_recycles_only_on_new_episode():
             assert index == 0 and isinstance(obs, Obs)
             observations.append(obs)
         for field in ("header", "tok_ints", "tok_feats", "tok_priv", "cand_ints", "cand_feats"):
-            np.testing.assert_array_equal(getattr(observations[0], field), getattr(observations[1], field))
+            for obs in (observations[0], observations[2]):
+                np.testing.assert_array_equal(getattr(obs, field), getattr(observations[1], field))
         return observations[0]
 
     try:
@@ -77,7 +88,8 @@ def test_actor_engine_recycles_only_on_new_episode():
                 env.send(0, {"op": "reset", "mode": "combat", "spec": spec, "privileged": True})
             obs = receive()
             pids = [env.envs[0]._proc.p.pid for env in envs]
-            assert (pids[0] != original[0]) == bool(n) and pids[1] == original[1]
+            assert (pids[0] != original[0]) == bool(n) and pids[1:] == original[1:]
+            assert bool(reset_requests[-1].get("trim_managed_heap")) == bool(n)
             for _ in range(4):
                 if obs.done or not obs.num_actions:
                     break
@@ -88,6 +100,14 @@ def test_actor_engine_recycles_only_on_new_episode():
     finally:
         for env in envs:
             env.close()
+
+
+@pytest.mark.parametrize("trim,recycle,engine", [(-1, 560, "csharp"), (512, 0, "csharp"),
+                                              (560, 560, "csharp"), (512, 560, "rust")])
+def test_actor_rejects_invalid_trim_threshold(trim, recycle, engine):
+    from sts2env import VecEnv
+    with pytest.raises(ValueError):
+        VecEnv(0, engine=engine, recycle_anon_mib=recycle, trim_anon_mib=trim)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX simulator pipes and signals")
@@ -153,6 +173,7 @@ def test_padded_actor_preserves_legal_actions_values_and_shaping(engine, monkeyp
         for observations, modes in (([event], [1]), ([combat, event, deck_view(event)], [0, 1, 1])):
             b = collate_ragged(Ragged.from_obs(observations, np.array(modes)), attend=True)
             raw = net.forward_phi(b.to("cpu"))
+            torch.testing.assert_close(net.policy_logits(b.to("cpu")), raw[0], rtol=0, atol=0)
             padded = padded_batch(b, 4).to("cpu")
             output = net.forward_phi(padded | {"padded_actor": True})
             count = len(observations)
@@ -160,6 +181,46 @@ def test_padded_actor_preserves_legal_actions_values_and_shaping(engine, monkeyp
             assert output[0][:count, b.width:].isneginf().all()
             for actual, expected in zip(output[1:], raw[1:]):
                 torch.testing.assert_close(actual[:count], expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_sent_frames_keep_terminal_health_and_probe_history(engine, selected):
+    from dataclasses import replace
+    from queue import Queue
+    from sts2rl import actor
+
+    combat = engine.reset_combat(fixture_spec(["FOREST_DEFENSE"] * 8))
+    after = replace(combat, header=combat.header.copy())
+    after.header[8] = 0
+    final = replace(after, header=after.header.copy())
+    final.header[4:6] = 1
+    trajectory = actor.Trajectory(actor.MODE_RUN, 3, {"seed": "sent-history"})
+    trajectory.hp_start, trajectory.max_hp = combat.hp, combat.max_hp
+    trajectory.probe = dict(selected=selected, episode_id="test", root_id="test", split="train",
+                            segments=[], reward_events=[])
+
+    def record(frame):
+        trajectory.obs.append(frame)
+        for name in ("actions", "logp", "logp_mu", "values", "rewards", "vers", "phi", "sig", "det", "anc", "forced"):
+            getattr(trajectory, name).append(0)
+        trajectory.nv.append(float("nan"))
+
+    record(combat)
+    queue = Queue()
+    actor.send_segment(trajectory, 0.25, queue, 0, after)
+    segment = queue.get_nowait()[2]
+    assert trajectory.seg0 == segment["len"] == 1
+    assert trajectory.obs[0].decision == combat.decision
+    assert trajectory.obs[0].hp == combat.hp
+    assert (trajectory.obs[0] is combat) == selected
+    np.testing.assert_array_equal(segment["ragged"].header[0], combat.header)
+    record(after)
+    cfg = TrainConfig(victory_hp_bonus=0.5, victory_hp_margin=0)
+    assert actor._finish(cfg, trajectory, final, queue, 0)
+    terminal = queue.get_nowait()[2]
+    assert terminal["len"] == 1 and terminal["run_len"] == 2
+    assert terminal["choices"]["VICTORY_HP:sum"] == combat.hp
+    assert terminal["probe_terminated"]
 
 
 def test_cuda_actor_indices_preserve_policy_outputs(engine):
@@ -369,8 +430,14 @@ def test_practice_result_uses_native_combat_victory(engine):
             assert obs.header[12] == won_before + 1 and not obs.in_combat
             assert obs.done and obs.victory and not obs.stuck
         else:
+            from fixtures.forestcraft_alberta_action import follow_homecoming_selection, homecoming_has_legacy_monster_error
             assert obs.header[12] == won_before and obs.in_combat
-            assert obs.stuck and not obs.done and not obs.victory
+            if homecoming_has_legacy_monster_error():
+                assert obs.stuck and not obs.done and not obs.victory
+            else:
+                assert (obs.hp, obs.floor) == (43, 1)
+                follow_homecoming_selection(engine, obs, [(43, 5), (43, 4), (43, 3), (43, 2), (43, 13),
+                                                         (28, 9), (10, 7), (4, 11), (0, 0)])
 
 
 @pytest.mark.parametrize("case", json.loads((Path(__file__).parent / "fixtures/forestcraft_rewards.json").read_text()),

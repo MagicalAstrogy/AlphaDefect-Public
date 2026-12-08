@@ -50,7 +50,7 @@ def deck_view(o: Obs) -> Obs:
     return Obs(h, ti, tf, o.tok_priv[keep].copy(), np.zeros((0, CAND_INTS), np.int32), np.zeros((0, CAND_FEATS), np.float32))
 
 
-def token_role(kind: np.ndarray, zone: np.ndarray) -> np.ndarray:
+def _classify_roles(kind: np.ndarray, zone: np.ndarray) -> np.ndarray:
     """每条记录的角色：-5 整局预生成内容（特权，只进价值头），-4 出怪池（加到全局记录，不进注意力），-3 招式预告（加到所属怪物），
     -2 能力与战斗计数（加到所属生物），0..4 汇总槽，-1 核心。"""
     role = np.full(kind.shape, -1, dtype=np.int64)
@@ -64,6 +64,20 @@ def token_role(kind: np.ndarray, zone: np.ndarray) -> np.ndarray:
     role[kind == TokenKind.FUTURE_CONTENT] = -5
     role[kind == TokenKind.ORACLE] = -6         # 预知记录（决策记录 280），同样只进价值头
     return role
+
+
+# Include a default row and column for identifiers added by newer game versions.
+_ROLE_KINDS = max(TokenKind) + 1
+_ROLE_ZONES = max(Zone) + 1
+_role_kind, _role_zone = np.indices((_ROLE_KINDS + 1, _ROLE_ZONES + 1))
+_TOKEN_ROLES = _classify_roles(_role_kind, _role_zone)
+del _role_kind, _role_zone
+
+
+def token_role(kind: np.ndarray, zone: np.ndarray) -> np.ndarray:
+    if kind.dtype.kind not in "iu" or zone.dtype.kind not in "iu":
+        return _classify_roles(kind, zone)
+    return _TOKEN_ROLES[np.clip(kind, 0, _ROLE_KINDS), np.clip(zone, 0, _ROLE_ZONES)]
 
 
 def fut_code(tf: np.ndarray) -> np.ndarray:
@@ -283,7 +297,7 @@ def collate_ragged(r: Ragged, attend: bool | None = None, *, group_small_cpu_bat
     N = len(r)
     n_tok = np.diff(r.tok_off); n_cand = np.diff(r.cand_off)
     S, M = len(r.tok_ints), max(1, int(n_cand.max(initial=0)))
-    step_t = np.repeat(np.arange(N), n_tok); loc_t = np.arange(S) - r.tok_off[step_t]
+    step_t = np.repeat(np.arange(N), n_tok)
     role = token_role(r.tok_ints[:, 0], r.tok_ints[:, 2])
     is_core = role == -1
     if attend:      # 局外帧：牌组、已有遗物、出怪池、买不起的商品（能力类、特征 17 为 1）、补上的 Boss 记录也进注意力，原来的去处照旧
@@ -296,13 +310,16 @@ def collate_ragged(r: Ragged, attend: bool | None = None, *, group_small_cpu_bat
         for col in (1, 2):
             a = r.cand_ints[:, col].astype(np.int64); ok = (a >= 0) & (a < np.diff(r.tok_off)[sc])
             is_core[r.tok_off[sc[ok]] + a[ok]] = True
-    core_cum = np.cumsum(is_core)
-    core_before = np.concatenate([[0], core_cum])[r.tok_off[:-1]]          # 每步之前的核心累计数
-    core_rank = core_cum - 1 - core_before[step_t]
-    n_core = np.bincount(step_t[is_core], minlength=N) if S else np.zeros(N, np.int64)
+    core_tokens = np.flatnonzero(is_core)
+    core_steps = step_t[core_tokens]
+    n_core = np.bincount(core_steps, minlength=N)
+    core_start = np.cumsum(n_core) - n_core
+    slots = np.arange(len(core_tokens)) - core_start[core_steps]
     K = max(1, int(n_core.max(initial=0)))
-    core_idx = np.zeros((N, K), np.int64); core_mask = np.zeros((N, K), bool)
-    core_idx[step_t[is_core], core_rank[is_core]] = np.flatnonzero(is_core); core_mask[step_t[is_core], core_rank[is_core]] = True
+    core_idx = np.zeros((N, K), np.int64)
+    core_mask = np.zeros((N, K), bool)
+    core_idx[core_steps, slots] = core_tokens
+    core_mask[core_steps, slots] = True
     # 能力 → 所属生物（owner 是本步内下标）
     owner = r.tok_ints[:, 3].astype(np.int64)
     pw = np.flatnonzero((role == -2) & (owner >= 0) & (owner < n_tok[step_t]))
@@ -314,12 +331,11 @@ def collate_ragged(r: Ragged, attend: bool | None = None, *, group_small_cpu_bat
     pool_dst = step_t[pool_tok] * N_POOLS + role[pool_tok]
     pool_cnt = np.bincount(pool_dst, minlength=N * N_POOLS).reshape(N, N_POOLS).astype(np.float32)
     # 候选与引用：核心记录引用其上下文表示（位置 = 整批下标），其余引用记录自身嵌入（位置 S + 整批下标）
-    glob = np.where(is_core, np.arange(S), S + np.arange(S))
     step_c = np.repeat(np.arange(N), n_cand); loc_c = np.arange(len(step_c)) - r.cand_off[step_c]
     def ref(col):
         a = r.cand_ints[:, col].astype(np.int64)
         g = np.clip(r.tok_off[step_c] + a, 0, max(S - 1, 0))
-        return np.where(a >= 0, glob[g] if S else -1, -1)
+        return np.where(a >= 0, np.where(is_core[g], g, S + g) if S else -1, -1)
     # 价值网络的特权汇总：抽牌堆按真实位置加权
     draw = np.flatnonzero(role == 0)
     draw_w = np.exp(-4.0 * r.tok_priv[draw, 0]).astype(np.float32)
@@ -333,8 +349,8 @@ def collate_ragged(r: Ragged, attend: bool | None = None, *, group_small_cpu_bat
     orc = np.flatnonzero(role == -6)
     orc_n = np.bincount(step_t[orc], minlength=N)
     otf = r.tok_feats[orc]      # 原值（未压缩）：0 类别、1 先后、2 子类
-    return Batch(r.tok_ints.astype(np.int64), squash(r.tok_feats).astype(np.float32), pw, pw_dst, mv, mv_dst, pool_tok, pool_dst, pool_cnt,
-                 core_idx, core_mask, r.cand_ints.astype(np.int64), squash(r.cand_feats).astype(np.float32), step_c, loc_c,
+    return Batch(r.tok_ints.astype(np.int64), squash(r.tok_feats).astype(np.float32, copy=False), pw, pw_dst, mv, mv_dst, pool_tok, pool_dst, pool_cnt,
+                 core_idx, core_mask, r.cand_ints.astype(np.int64), squash(r.cand_feats).astype(np.float32, copy=False), step_c, loc_c,
                  ref(1), ref(2), n_cand > 0, draw, step_t[draw], draw_w, draw_wsum,
                  r.header[:, 1].astype(np.int64), r.modes().astype(np.int64), macro_rows(r.header, r.modes()),
                  glob_tok, r.header[step_t[glob_tok], 16:18].astype(np.int64), M, _groups(n_core, K, group_small_cpu_batches),
@@ -363,10 +379,13 @@ def _draw_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarr
     版本 15 及以前的帧（实机桥接换新引擎之前、队列里的旧轨迹）没有这两项，按能抽牌、空位 = 10 − 手牌张数算，不当成禁止抽牌。"""
     h = r.header[step_t[glob_tok]]
     old = h[:, 0] < 16
-    hand = (r.tok_ints[:, 0] == TokenKind.CARD) & (r.tok_ints[:, 2] == Zone.HAND)
-    n_hand = np.bincount(step_t[hand], minlength=len(r))[step_t[glob_tok]]
     can = np.where(old, 1, h[:, 26]).astype(np.float32)
-    space = np.where(old, np.maximum(0, 10 - n_hand), h[:, 27]) * (h[:, 11] > 0)
+    space = h[:, 27]
+    if old.any():
+        hand = (r.tok_ints[:, 0] == TokenKind.CARD) & (r.tok_ints[:, 2] == Zone.HAND)
+        n_hand = np.bincount(step_t[hand], minlength=len(r))[step_t[glob_tok]]
+        space = np.where(old, np.maximum(0, 10 - n_hand), space)
+    space = space * (h[:, 11] > 0)
     return np.stack([can, space.astype(np.float32) / 10.0], 1)
 
 
@@ -393,7 +412,9 @@ def _v19_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarra
 
 def macro_rows(header: np.ndarray, modes: np.ndarray) -> np.ndarray:
     """整局里战斗之外的决策：不在战斗中，且不是战斗、结束、卡住这几类（与 actor.is_macro 一致）。"""
-    return (modes == 1) & (header[:, 11] == 0) & ~np.isin(header[:, 1], [DecisionKind.COMBAT, DecisionKind.GAME_OVER, DecisionKind.STUCK])
+    decision = header[:, 1]
+    return ((modes == 1) & (header[:, 11] == 0) & (decision != DecisionKind.COMBAT)
+            & (decision != DecisionKind.GAME_OVER) & (decision != DecisionKind.STUCK))
 
 
 def _small_cpu_groups(n_core: np.ndarray, width: int):

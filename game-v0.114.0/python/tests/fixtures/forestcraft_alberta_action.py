@@ -477,6 +477,34 @@ CASES += [{'request': {'op': 'reset',
   'after': (6, 50, 23),
   'following': [(5, 32, 23, 10), (9, 18, 23, 8), (7, 18, 23, 10), (9, 0, 23, 0)]}]
 
+def homecoming_has_legacy_monster_error():
+    from sts2env.env import DEFAULT_GAME_DIR
+    game_dir = Path(os.environ.get("STS2_GAME_DIR", DEFAULT_GAME_DIR))
+    with (game_dir / "mods/shadowversebydmod/shadowversebydmod.dll").open("rb") as dll:
+        return hashlib.file_digest(dll, "sha256").hexdigest() == "02f43a1d8102fbf5ff47d7cf4243f4fbb92a34cefc2e722e33c4aa8709e65d0c"
+
+
+def follow_homecoming_selection(engine, obs, expected, digest=None):
+    from sts2env.protocol import ActionKind, DecisionKind
+    wins = obs.combats_won
+    floor = obs.floor
+    assert obs.decision == DecisionKind.CARD_SELECT and obs.num_actions == 7
+    for hp, legal in expected:
+        assert obs.in_combat and not obs.stuck and not obs.done
+        if obs.decision == DecisionKind.CARD_SELECT:
+            action = 0
+        else:
+            assert obs.decision == DecisionKind.COMBAT
+            action, = (i for i, row in enumerate(obs.cand_ints) if row[0] == ActionKind.END_TURN)
+        obs = engine.step(action)
+        assert (obs.hp, obs.floor, obs.num_actions, obs.combats_won) == (hp, floor, legal, wins)
+        if digest is not None:
+            for key in ("header", "tok_ints", "tok_feats", "tok_priv", "cand_ints", "cand_feats"):
+                digest.update(getattr(obs, key).tobytes())
+    assert obs.done and not obs.stuck and not obs.victory and obs.hp == 0
+    return obs
+
+
 def replay(case):
     from sts2env import Sts2Env
     from sts2env.protocol import parse
@@ -488,6 +516,15 @@ def replay(case):
         for action in case["actions"]:
             assert not obs.stuck and not obs.done and 0<=action<obs.num_actions
             obs=engine.step(action)
+        if not case["continues"] and not homecoming_has_legacy_monster_error():
+            assert (obs.hp, obs.floor) == (45, 12)
+            following = [(45, 5), (45, 4), (45, 3), (45, 2), (45, 14), (34, 14), (16, 9), (10, 12), (0, 0)]
+            obs = follow_homecoming_selection(engine, obs, following, digest)
+            log.seek(0)
+            messages = log.read().decode(errors="replace")
+            assert "[finished-card-error]" not in messages and "No valid followup state" not in messages
+            return dict(continued=True, steps=len(case["actions"]), subsequent=len(following),
+                        floor=obs.floor, hp=obs.hp, frames=digest.hexdigest())
         assert (obs.num_actions,int(obs.hp),int(obs.floor))==tuple(case["after"])
         for i in range(len(case["following"])+1):
             for k in ("header","tok_ints","tok_feats","tok_priv","cand_ints","cand_feats"):

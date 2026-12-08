@@ -331,6 +331,9 @@ public sealed partial class Observation
     {
         var atks = s.Intents.OfType<AttackIntent>().ToList();
         if (atks.Count == 0) return (0, 0, 0);
+        // The generic projection adds future stat changes to DamageCalc. A soldier's
+        // placeholder cannot encode its forecast, so retain the public displayed damage.
+        if (UsesSingleSoldierForecast(m, atks[0])) return null;
         if (_plans == null || !_plans.TryGetValue(c, out var plan)) return null;
         var cs = c.CombatState!;
         var player = RunSession.State.Players[0].Creature;

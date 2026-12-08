@@ -173,9 +173,13 @@ class VecEnv:
     """N 个引擎进程。请求先全部发出、再依次读取，各进程并行计算。"""
 
     def __init__(self, n: int, dll: Path = DEFAULT_DLL, labels: bool = False, log: Any = subprocess.DEVNULL,
-                 engine: str | None = None, *, recycle_anon_mib: int = 0):
+                 engine: str | None = None, *, recycle_anon_mib: int = 0, trim_anon_mib: int = 0):
         if recycle_anon_mib < 0 or (recycle_anon_mib and not Path("/proc/self/status").is_file()):
             raise ValueError("A simulator memory limit requires Linux procfs and a nonnegative MiB value")
+        if trim_anon_mib < 0 or (trim_anon_mib and
+                (trim_anon_mib >= recycle_anon_mib or (engine or default_engine()) != "csharp")):
+            raise ValueError("Managed heap trimming requires a C# simulator and a threshold below its recycle limit")
+        self._trim_anon_kib = trim_anon_mib * 1024
         self._recycle_anon_kib = recycle_anon_mib * 1024
         self._args = (dll, labels, log, engine or default_engine())
         self.envs = [Sts2Env(*self._args) for _ in range(n)]
@@ -250,9 +254,9 @@ class VecEnv:
     def send(self, i: int, req: dict) -> None:
         """向第 i 个进程发请求（{"op": "step", "action": a} 或 reset 请求），不等待结果。"""
         if req.get("op") == "reset":
-            if self._recycle_anon_kib and self._sel is not None and i not in self._pending:
-                self._recycle_before_reset(i)
             req = dict(req, labels=self.envs[i].labels)
+            if self._recycle_anon_kib and self._sel is not None and i not in self._pending:
+                self._prepare_actor_reset(i, req)
         try:
             if i in self._writes:
                 raise RuntimeError("A request is still being written to this simulator")
@@ -325,7 +329,8 @@ class VecEnv:
                 if not timeout:
                     return out
 
-    def _recycle_before_reset(self, i: int) -> None:
+    def _prepare_actor_reset(self, i: int, req: dict) -> None:
+        """At an async episode boundary, recycle at the hard limit or trim a warm CLR heap."""
         old = self.envs[i]
         pid = old._proc.p.pid
         try:
@@ -334,6 +339,8 @@ class VecEnv:
         except FileNotFoundError:
             return
         if used < self._recycle_anon_kib:
+            if self._trim_anon_kib and used >= self._trim_anon_kib:
+                req["trim_managed_heap"] = True
             return
         self._respawn(i, graceful=True)
         print(f"Simulator {pid} replaced by {self.envs[i]._proc.p.pid} at episode reset, anonymous memory {used // 1024} MiB", flush=True)

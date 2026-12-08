@@ -56,6 +56,10 @@ public static class StateProbe
                 o["pets"] = pets.Select(c => new Dictionary<string, object?> { ["id"] = c.Monster?.Id.Entry, ["hp"] = c.CurrentHp, ["max_hp"] = c.MaxHp, ["block"] = c.Block, ["alive"] = c.IsAlive }).ToList();
             var enemies = Enemies(cs, me.Creature);
             o["enemies"] = enemies.Select(c => Enemy(c, cs)).ToList();
+            var bosses = cs.Enemies.Select(c => c.Monster).OfType<shadowversebydmod.Scripts.CharBosses.DownfallCharacterBoss>().ToList();
+            if (bosses.Count > 0)
+                o["boss_hands"] = bosses.Select(b => new { id = b.Id.Entry,
+                    cards = b.State.Hand.Select(c => new { model = c.Model, upgraded = c.Upgraded, super_evolved = c.SuperEvolved }) });
             if (d != null) o["choices"] = d.Choices.Select(ch => Choice(ch, pcs, enemies, me, run.Selecting?.Options)).ToList();
         }
         else

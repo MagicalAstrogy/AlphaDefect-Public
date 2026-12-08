@@ -164,3 +164,50 @@ class Muon:
                     self.z[n].copy_(z.to(self.z[n].device))
             self.sf_k, self.sf_weight_sum, self.sf_lr_max = int(sf.get("k", 0)), float(sf.get("weight_sum", 0.0)), float(sf.get("lr_max", -1.0))
         return n_ok
+
+
+class CudaGraphMuon(Muon):
+    """Replay a warmed constant-rate Muon step. Keep a single graph per learner."""
+
+    _graph = None
+    _graph_key = None
+    _warm_key = None
+
+    @torch.no_grad()
+    def step(self, ok: torch.Tensor) -> None:
+        if self.sf or ok.device.type != "cuda":
+            return super().step(ok)
+        grads = [p.grad for p in self.params]
+        active = [g for g in grads if g is not None]
+        if not active:
+            return super().step(ok)
+        key = (tuple(g is not None for g in grads), ok.device, ok.dtype, ok.shape,
+               self.lr, self.momentum, self.nesterov, self.ns_steps, self.rms)
+        if self._graph_key != key:
+            # A changing schedule or a temporarily unused head can always run eagerly.
+            # Never accumulate capture pools as the training workload changes.
+            if self._graph is not None or self._warm_key != key:
+                self._warm_key = key
+                return super().step(ok)
+
+            graph = torch.cuda.CUDAGraph()
+            static_grads = [torch.empty_like(g) for g in active]
+            flag = torch.empty_like(ok)
+            with torch.cuda.device(ok.device):
+                stream = torch.cuda.Stream(priority=torch.cuda.current_stream().priority)
+                replacements = iter(static_grads)
+                try:
+                    for p, g in zip(self.params, grads):
+                        if g is not None:
+                            p.grad = next(replacements)
+                    with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                        super().step(flag)
+                finally:
+                    for p, g in zip(self.params, grads):
+                        p.grad = g
+            self._graph, self._graph_key = graph, key
+            self._static_grads, self._flag = static_grads, flag
+
+        torch._foreach_copy_(self._static_grads, active)
+        self._flag.copy_(ok)
+        self._graph.replay()

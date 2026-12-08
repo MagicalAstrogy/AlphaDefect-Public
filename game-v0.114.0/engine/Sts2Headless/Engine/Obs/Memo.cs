@@ -5,6 +5,8 @@ using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.MonsterMoves.Intents;
+using shadowversebydmod.Scripts.CharBosses;
 
 namespace Sts2Headless;
 
@@ -191,10 +193,17 @@ public sealed partial class Observation
         return (living, hittable);
     }
 
+    // Soldier and puppet tooltips calculate one target-aware hit from the boss forecast.
+    // Their inherited SingleAttackIntent is constructed with a placeholder base damage of zero.
+    static bool UsesSingleSoldierForecast(MonsterModel? monster, AttackIntent intent) =>
+        monster is (DownfallSoldier or DownfallPortalMinion)
+        && intent.GetType().FullName == "shadowversebydmod.Scripts.CharBosses.DownfallSoldierIntent";
+
     /// <summary>怪物攻击意图的单次伤害（AttackIntent.GetSingleDamage：过一遍 Hook.ModifyDamage）。回合结束预演、生物记录、招式预告第 0 步对同一意图各问一遍。
     /// 招式预告往后推时会临时改出招记录，那段停用记忆（AddMoves）。抛异常时不记。</summary>
     static int AtkSingle(MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent atk, IEnumerable<Creature> targets, Creature owner)
     {
+        if (UsesSingleSoldierForecast(owner.Monster, atk)) return AtkTotal(atk, targets, owner);
         var m = Memo;
         if (m == null) return atk.GetSingleDamage(targets, owner);
         if (m.AtkSingle.TryGetValue((atk, owner), out var e) && ReferenceEquals(e.targets, targets)) return e.v;

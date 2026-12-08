@@ -36,7 +36,12 @@ public sealed partial class Observation
             var targets = cs.PlayerCreatures;
             foreach (AbstractIntent intent in m.NextMove.Intents)
             {
-                if (intent is AttackIntent atk)
+                if (DuoHandHits(c, intent, targets, out var hits))
+                {
+                    _f[7] = hits.Sum(h => h.Repeats); _f[8] += hits.Sum(h => h.Damage * h.Repeats);
+                    _f[6] = hits.Length == 0 ? 0 : hits[0].Damage;
+                }
+                else if (intent is AttackIntent atk)
                 {
                     try { _f[6] = AtkSingle(atk, targets, c); _f[7] = Math.Max(1, atk.Repeats); _f[8] += AtkTotal(atk, targets, c); } catch { }
                 }
@@ -268,7 +273,12 @@ public sealed partial class Observation
         _f[0] = step; _f[1] = prob; _f[2] = cond ? 1 : 0;
         foreach (AbstractIntent intent in s.Intents)
         {
-            if (intent is AttackIntent atk)
+            if (step == 0 && DuoHandHits(c, intent, targets, out var hits))
+            {
+                _f[4] = hits.Sum(h => h.Repeats); _f[6] += hits.Sum(h => h.Damage * h.Repeats);
+                _f[5] = hits.Length == 0 ? 0 : hits[0].Damage;
+            }
+            else if (intent is AttackIntent atk)
             {
                 try
                 {

@@ -157,6 +157,21 @@ class PolicyValueNet(nn.Module):
     _sum_terms = staticmethod(_sum_token_terms)
     _sum_projections = staticmethod(_sum_token_projections)
 
+    def enable_varlen_flash(self, device):
+        """Use the public varlen operator when the packed learner supports FlashAttention."""
+        if (device.type != "cuda" or torch.version.cuda is None or
+                not torch.backends.cuda.is_flash_attention_available() or
+                torch.cuda.get_device_capability(device)[0] < 8):
+            return
+        head_size = self.cfg.d // self.cfg.heads
+        if head_size % 8 or head_size > 256:
+            return
+        try:
+            from torch.nn.attention.varlen import varlen_attn
+        except ImportError:
+            return
+        self._varlen_flash = varlen_attn
+
     def fuse_token_sums(self):
         """Fuse only the bandwidth-bound additions. Linear layers keep their normal autocast kernels."""
         if torch.version.cuda is not None:
@@ -369,6 +384,7 @@ class PolicyValueNet(nn.Module):
         # （反向是 index_add，不走按下标排序的 indexing_backward）。与原实现数学等价（fp32 下输出差约 1e-5），只在显卡上生效。
         # 不是参数，不进检查点；学习进程按 cfg.learner_fast 打开，采集、评测仍用原实现
         self.fast = False
+        self._varlen_flash = None
 
     def _take(self, t: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         """按下标取行：fast 时用 index_select，否则用下标取值（两者结果相同，反向的实现不同）。"""
@@ -535,12 +551,20 @@ class PolicyValueNet(nn.Module):
              .index_copy(0, dest_pool, pools.reshape(-1, d).to(e.dtype)))
         H = self.cfg.heads
         dh = d // H
+        # FlashAttention consumes one int32 prefix sum for all layers of this minibatch.
+        cu_offsets = offsets.to(torch.int32) if self._varlen_flash is not None and max_len is not None and T < 2**31 else None
         for layer in self.encoder.layers:       # 与 nn.TransformerEncoderLayer(norm_first=True, 激活 relu, 无 dropout) 相同的计算
             h = layer.norm1(x)
             qkv = F.linear(h, layer.self_attn.in_proj_weight, layer.self_attn.in_proj_bias).view(T, 3, H, dh)
-            q, k, v = (torch.nested.nested_tensor_from_jagged(qkv[:, j], offsets, min_seqlen=N_POOLS if max_len else None, max_seqlen=max_len).transpose(1, 2)
-                       for j in range(3))
-            o = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).values().reshape(T, d)
+            if cu_offsets is not None and qkv.dtype == torch.bfloat16:
+                from torch.nn.attention import SDPBackend, sdpa_kernel
+                with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                    o = self._varlen_flash(qkv[:, 0], qkv[:, 1], qkv[:, 2], cu_offsets, cu_offsets,
+                                           max_len, max_len).reshape(T, d)
+            else:
+                q, k, v = (torch.nested.nested_tensor_from_jagged(qkv[:, j], offsets, min_seqlen=N_POOLS if max_len else None, max_seqlen=max_len).transpose(1, 2)
+                           for j in range(3))
+                o = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).values().reshape(T, d)
             x = x + layer.self_attn.out_proj(o)
             x = x + layer.linear2(F.relu(layer.linear1(layer.norm2(x))))
         x = self.norm(x)
@@ -665,6 +689,13 @@ class PolicyValueNet(nn.Module):
         if rec is not None:
             extra["rcy_l1"] = rec["l1"]     # 第一遍的对数几率（学习端据此记“回灌改了多少”）
         return logits, value, self.phi_mlp(g).squeeze(-1), extra
+
+    def policy_logits(self, b: dict) -> torch.Tensor:
+        """Compute the public action scores for a frozen evaluation policy."""
+        rec = self._recycle(b) if self.cfg.recycle else None
+        e, ctx, g = self._encode_checked(b, rec)
+        logits, _ = self._cand_logits(b, e, ctx, g, None if rec is None else rec["cand"])
+        return logits
 
     def forward_infer(self, b: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """推理专用的前向（搜索、评测；2026-11-16，tools/pimc_infer.py）：只算策略对数几率与价值，与 forward 的这两项逐位相同。
