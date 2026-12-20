@@ -8,3 +8,8 @@ out/
 # downloaded network files (they are release assets; see weights/README.md)
 weights/files*/
 weights/teachers/
+# Forestcraft workstations keep runs, credentials and weights outside Git.
+/game-v0.114.0/python/runs/
+/game-v0.114.0/game/
+/game-v0.114.0/data/*.pt
+/game-v0.114.0/data/*.pth

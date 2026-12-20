@@ -55,19 +55,32 @@ def test_boss_end_hp(hp, expected):
     assert t.rewards[-1] == pytest.approx(expected)
 
 
-def test_scheduled_act_three_first_win_and_final_boss():
+@pytest.mark.parametrize("scheduled", [True, False])
+def test_act_three_first_win_and_final_boss(scheduled):
     t = run_state()
+    if not scheduled:
+        t.boss_route = None
+    t.probe = {"selected": True, "reward_events": []}
     cfg = scoring()
     for act, enc, won, expected in [(0,"A",True,-.006), (1,"B",True,-.006),
-                                    (2,"C",True,.494), (2,"D",True,-.006)]:
+                                    (2,"C",True,.5), (2,"D",True,-.006)]:
         t.fought_bosses.append(enc)
         t.cb_key = f"{act}:Boss:{enc}"
         t.rewards.append(0.0)
         settle_run_boss(cfg, t, SimpleNamespace(hp=40, max_hp=80, done=enc=="D", victory=enc=="D" and won))
         assert t.rewards[-1] == pytest.approx(expected)
+    assert [step for step, name, _ in t.probe["reward_events"] if name == "boss_end_hp"] == [1, 2, 4]
     assert t.ms_full == .5
     t = run_state()
     t.fought_bosses = ["A","B","C"]
     t.cb_key = "2:Boss:C"
     settle_run_boss(cfg, t, SimpleNamespace(hp=0, max_hp=80, done=True, victory=False))
     assert t.rewards == [0.0]
+
+
+def test_unscheduled_act_three_encounter_still_charges_hp():
+    t = run_state()
+    t.fought_bosses = ["A", "B"]
+    t.cb_key = "2:Boss:other"
+    settle_run_boss(scoring(), t, SimpleNamespace(hp=50, max_hp=100, done=False, victory=False))
+    assert t.rewards == pytest.approx([-.006])

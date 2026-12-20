@@ -68,14 +68,24 @@ def stun_cases(env, vocab):
     import numpy as np
     from sts2env.protocol import ActionKind as A
     result=[]
-    for name,act,prefix in (("DRAGON_NINE",0,[]),("DRAGON_RAMP",2,[0,4,0,4,5,5,5,5,5,5,4,4,4,4,4,4,4,5,4,5,5])):
+    for name,act in (("DRAGON_NINE",0),("DRAGON_RAMP",2)):
         obs=env.reset_combat(setup(name,act,"BOSS-STUN-0","WHISTLE",20))
-        for action in prefix:
-            assert not obs.done and not obs.stuck and action<obs.num_actions
-            obs=env.step(action)
-        _,owner,_=panel(obs)
-        index=next(i for i,(kind,src,dst,*_) in enumerate(obs.cand_ints) if kind==A.PLAY_CARD
-                   and dst==owner and vocab[obs.tok_ints[src,1]]=="CARD.WHISTLE")
+        # The 1.6.8 action indices differ from the older scripted opening.
+        # Wait for the visible aura, then play the same stun against the owner.
+        for _ in range(30):
+            assert not obs.done and not obs.stuck
+            held,owner,_=panel(obs)
+            index=next((i for i,(kind,src,dst,*_) in enumerate(obs.cand_ints) if kind==A.PLAY_CARD
+                        and dst==owner and vocab[obs.tok_ints[src,1]]=="CARD.WHISTLE"),None)
+            if index is not None and (name=="DRAGON_NINE" or np.any(obs.tok_feats[held,15]>0)):
+                break
+            end=next((i for i,kind in enumerate(obs.cand_ints[:,0]) if kind==A.END_TURN),None)
+            if end is None:
+                kind,src=obs.cand_ints[0,:2]
+                assert kind==A.SELECT_CARD and vocab[obs.tok_ints[src,1]]=="CARD.WHISTLE"
+            obs=env.step(end if end is not None else 0)
+        else:
+            raise AssertionError(f"No playable Whistle for {name}")
         obs=env.step(index);held,_,stats=panel(obs);tf=obs.tok_feats[held]
         assert stats[10]==1
         aura=tf[:,15]>0;frozen=tf[~aura]

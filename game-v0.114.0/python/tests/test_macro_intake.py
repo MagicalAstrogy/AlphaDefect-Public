@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from sts2rl.features import Ragged
-from sts2rl.train import deferred_macro_intake, macro_cut_intake, macro_defer
+from sts2rl.train import deferred_macro_intake, gae_macro, macro_cut_intake, macro_defer
 
 
 def segment(first, acts, versions, **extra):
@@ -76,3 +76,55 @@ def test_group_and_interrupted_games_keep_terminal_release():
     assert macro_defer(segment(5, [0, 1], [1, 1], segment=True, forced=np.array([False, True])), pending, 1, cfg) is None
     final = macro_defer(segment(7, [1], [1], run_len=8), pending, 1, cfg)
     assert final["macro_outcome"] == "partial" and final["len"] == 3
+
+
+def test_lossy_remote_macro_drops_only_interrupted_chain():
+    cfg = SimpleNamespace(macro_lam=.95, macro_seg_adv=False, macro_defer_lag=6)
+    pending = {}
+    first = segment(0, [0, 0], [8, 8], segment=True, lossy_transport=True)
+    assert macro_defer(first, pending, 9, cfg) is None
+    final = segment(4, [0], [9], run_len=5, lossy_transport=True)
+    assert macro_defer(final, pending, 9, cfg) is None
+    assert final["gap_macro_rows"] == 3 and not pending
+    assert not first["fresh"].any() and not final["fresh"].any()
+    complete = segment(0, [0, 0], [9, 9], run_len=2, lossy_transport=True)
+    assert macro_defer(complete, pending, 9, cfg)["len"] == 2
+
+
+def test_choice_trace_collapses_singletons_and_keeps_combat_rewards():
+    # The forced continuation has a deliberately poor value estimate. It must
+    # cancel when propagating back to the preceding actual choice.
+    values = np.array([0.2, 9.0, -7.0, 0.4])
+    rewards = np.array([0.0, 0.1, 0.2, 1.0])
+    macro = np.array([True, False, True, True])
+    adv = np.zeros(4)
+    ret = np.zeros(4)
+    offsets = np.array([0, 2, 6, 7, 10])
+    gae_macro(values, rewards, macro, 0.5, adv, ret, boot=0.2, cand_off=offsets)
+    np.testing.assert_allclose(ret, [1.1, 0, 1.0, 1.2])
+    np.testing.assert_allclose(adv, [0.9, 0, 8.0, 0.8])
+    gae_macro(values, rewards, macro, 0.5, adv, ret, cut=np.array([0, 0, 0, 1]), cand_off=offsets)
+    np.testing.assert_allclose(ret, [0.7, 0, 0.6, 1.0])
+    gae_macro(values, rewards, macro, 0.5, adv, ret, boot=0.2)
+    np.testing.assert_allclose(ret, [-2.9, 0, 1.0, 1.2])
+
+
+def test_choice_trace_crosses_segments_and_respects_exploration_cuts():
+    cfg = SimpleNamespace(macro_lam=0.5, macro_seg_adv=False, macro_defer_lag=6,
+                          macro_release_at_cut=True, macro_choice_trace=True, run_group=1)
+    pending = {}
+    first = segment(0, [0, 0], [1, 1], segment=True)
+    assert macro_defer(first, pending, 2, cfg) is None
+    middle = segment(2, [1, 1], [2, 2], segment=True, forced=np.array([False, True]))
+    prefix = macro_defer(middle, pending, 2, cfg)
+    np.testing.assert_allclose(prefix["ret"], [3.3, 2.3, 1.3])
+    final = macro_defer(segment(4, [2], [3], run_len=5, win=True), pending, 3, cfg)
+    np.testing.assert_allclose(final["ret"], [2, 1])
+    assert not pending
+
+
+def test_macro_choice_trace_boolean_override():
+    from sts2rl.config import TrainConfig
+    assert not TrainConfig().macro_choice_trace
+    assert TrainConfig.from_args(["--macro-choice-trace"]).macro_choice_trace
+    assert not TrainConfig.from_args(["--no-macro-choice-trace"]).macro_choice_trace

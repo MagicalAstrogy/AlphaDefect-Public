@@ -154,31 +154,122 @@ def combat_spec(root, encounter, seed, next_encounter=None):
     return spec
 
 
+def validate_practice_fractions(chain, second):
+    if not 0 <= chain < 1:
+        raise ValueError("Downfall chain fraction must be in [0, 1)")
+    if not 0 <= second <= 0.5 * (1 - chain):
+        raise ValueError("Downfall second-only fraction exceeds the Act 3 single budget")
+
+
+def practice_settings(cfg, bank_sha):
+    validate_practice_fractions(cfg.downfall_chain_fraction, cfg.downfall_second_fraction)
+    return dict(training_bank_sha256=bank_sha, chain_fraction=cfg.downfall_chain_fraction,
+                second_fraction=cfg.downfall_second_fraction)
+
+
+def practice_kind(act, chain, second):
+    if chain:
+        return "chain"
+    if second:
+        return "second_only"
+    return f"act{act + 1}_single"
+
+
+class RunLossSampler:
+    """Estimate the recent loss probability of a boss in each actual tower slot.
+
+    Only full runs feed the statistics. Practice outcomes would reflect the
+    sampler's own choice of decks, opponents and fights. Priors correspond to
+    three losses in fifteen attempts. Each observation discounts the previous
+    history for just that encounter, so rare bosses retain their evidence.
+    """
+    def __init__(self, mix):
+        if not 0 <= mix <= 1:
+            raise ValueError("Downfall failure mixture must be in [0, 1]")
+        self.mix = mix
+        self.history = {}
+
+    def observe(self, fought, results):
+        if not self.mix:
+            return
+        for slot, boss in enumerate(fought):
+            key = (slot, boss)
+            won = results.get(f"{ACT_OF[boss]}:{boss}")
+            if won is None:
+                continue
+            lost, n = self.history.get(key, (0., 0.))
+            self.history[key] = (lost * .99 + int(not won), n * .99 + 1)
+
+    def probabilities(self, pool, slot):
+        weights = []
+        for boss in pool:
+            lost, n = self.history.get((slot, boss), (0., 0.))
+            weights.append(((lost + 3) / (n + 15)) ** 1.5)
+        total = sum(weights)
+        return [weight / total for weight in weights]
+
+    def select(self, rng, default, pool, slot):
+        if not self.mix or rng.random() >= self.mix:
+            return default
+        return str(rng.choice(pool, p=self.probabilities(pool, slot)))
+
+
 class DownfallPractice:
-    def __init__(self, path, rng, rank, chain_fraction):
+    def __init__(self, path, rng, rank, chain_fraction, second_fraction=0.0, failure_mix=0.0):
+        validate_practice_fractions(chain_fraction, second_fraction)
         self.roots = training_roots(path)
         self.rng, self.rank, self.chain_fraction = rng, rank, chain_fraction
+        self.second_fraction = second_fraction
         self.singles = []
+        self.loss_sampler = RunLossSampler(failure_mix)
 
-    def sample(self, boss_pools=None):
+    def sample(self, boss_pools=None, second_pool=None):
         if self.chain_fraction and self.rng.random() < self.chain_fraction:
             bosses = BOSSES_BY_ACT[2]
-            encounter = str(self.rng.choice(bosses))
-            following = str(self.rng.choice([boss for boss in bosses if profession(boss) != profession(encounter)]))
+            encounter = self.loss_sampler.select(self.rng, str(self.rng.choice(bosses)), bosses, 2)
+            pool = [boss for boss in bosses if profession(boss) != profession(encounter)]
+            following = self.loss_sampler.select(self.rng, str(self.rng.choice(pool)), pool, 3)
         else:
             if not self.singles:
                 self.singles = list(self.rng.permutation(tuple(ACT_OF)))
             encounter = str(self.singles.pop())
+            act = ACT_OF[encounter]
+            encounter = self.loss_sampler.select(self.rng, encounter, BOSSES_BY_ACT[act], act)
             following = None
         roots = self.roots[ACT_OF[encounter]]
         seed = f"DWF-TRAIN-{self.rank}-{int(self.rng.integers(1 << 62))}"
+        # Preserve act quotas and the original 28-boss rotation at zero mix. Only an Act 3 single
+        # can spend its slot on a real second fight. Zero consumes no extra RNG.
+        fallback = False
+        if self.second_fraction and not following and ACT_OF[encounter] == 2:
+            if self.rng.random() < self.second_fraction / (0.5 * (1 - self.chain_fraction)):
+                if second_pool is None:
+                    second_pool = boss_pools[2] if boss_pools is not None else ()
+                eligible = [e for e in second_pool if e.get("second") and e.get("act") == 2
+                            and e.get("snap") and ACT_OF.get(e.get("prev")) == ACT_OF.get(e.get("encounter")) == 2
+                            and profession(e["prev"]) != profession(e["encounter"])]
+                if eligible:
+                    if self.loss_sampler.mix and self.rng.random() < self.loss_sampler.mix:
+                        probs = self.loss_sampler.probabilities([e["encounter"] for e in eligible], 3)
+                        entry = eligible[int(self.rng.choice(len(eligible), p=probs))]
+                    else:
+                        entry = eligible[int(self.rng.integers(len(eligible)))]
+                    spec = combat_spec(dict(act=2, player_snapshot=entry["snap"]), entry["encounter"], seed)
+                    return dict(spec, second=True, prev_encounter=entry["prev"])
+                fallback = True
+        root = None
         if boss_pools is not None:
             matches = [entry for entry in boss_pools[ACT_OF[encounter]]
                        if entry["encounter"] == encounter and not entry.get("second")]
             if matches:
                 entry = matches[int(self.rng.integers(len(matches)))]
-                return combat_spec(dict(act=entry["act"], player_snapshot=entry["snap"]), encounter, seed, following)
-        return combat_spec(roots[int(self.rng.integers(len(roots)))], encounter, seed, following)
+                root = dict(act=entry["act"], player_snapshot=entry["snap"])
+        if root is None:
+            root = roots[int(self.rng.integers(len(roots)))]
+        spec = combat_spec(root, encounter, seed, following)
+        if fallback:
+            spec["second_fallback"] = True
+        return spec
 
 
 def native_boss_matches(obs, spec, vocab):
@@ -186,6 +277,12 @@ def native_boss_matches(obs, spec, vocab):
                 "ENCOUNTER." + spec["next_encounter"] if spec.get("next_encounter") else None)
     ids = [int(i) for i in obs.header[16:18]]
     actual = tuple(vocab[i] if 0 < i < len(vocab) else None for i in ids)
+    if spec.get("second"):
+        previous, current = spec.get("prev_encounter"), spec["encounter"]
+        return (obs.act == spec["act"] == 2 and not spec.get("next_encounter")
+                and ACT_OF.get(previous) == ACT_OF.get(current) == 2 and profession(previous) != profession(current)
+                and actual == ("ENCOUNTER." + previous, "ENCOUNTER." + current)
+                and tuple(obs.header[23:26]) == (0, 1, 1))
     return obs.act == spec["act"] and actual == expected
 
 

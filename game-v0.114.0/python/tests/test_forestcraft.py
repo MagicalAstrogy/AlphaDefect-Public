@@ -102,6 +102,113 @@ def test_actor_engine_memory_actions_only_on_new_episode(monkeypatch):
             env.close()
 
 
+@pytest.mark.parametrize("action", ["reuse", "pressure", "worker_exit"])
+def test_episode_gc_preserves_one_reset_and_the_next_action(monkeypatch, action):
+    from sts2env.protocol import Obs
+    from sts2env import env as module
+    from sts2env.env import VecEnv
+
+    # Cross the real policy thresholds without depending on the host's CLR footprint.
+    with VecEnv(1, engine="csharp", trim_anon_mib=512, recycle_anon_mib=560,
+                adaptive_reset_gc=True) as candidate, VecEnv(1, engine="csharp") as reference:
+        def receive(world):
+            [(slot, obs)] = world.recv_ready(timeout=60)
+            assert slot == 0 and isinstance(obs, Obs)
+            return obs
+
+        def compare(first, second):
+            for key in ("tok_ints", "tok_feats", "tok_priv", "cand_ints", "cand_feats"):
+                np.testing.assert_array_equal(getattr(first, key), getattr(second, key))
+
+        openings = []
+        command = module._Process.command
+        def track(req):
+            if req["op"] == "reset":
+                openings.append(req["spec"]["seed"])
+            return command(req)
+        monkeypatch.setattr(module._Process, "command", staticmethod(track))
+        spec = lambda seed: dict(op="reset", mode="combat", spec=fixture_spec(["FOREST_DEFENSE"] * 8, seed=seed))
+        for world in (candidate, reference):
+            world.send(0, spec("RESET-INITIAL"))
+        compare(receive(candidate), receive(reference))
+        old = candidate.envs[0]._proc.p
+        monkeypatch.setattr(module, "_anon_kib", lambda pid: 561 * 1024)
+        pressure = iter((False, action == "pressure"))
+        monkeypatch.setattr(candidate._group_memory, "pressured", lambda: next(pressure))
+        candidate.send(0, spec("RESET-NEXT"))
+        assert candidate.pending == {0} and openings.count("RESET-NEXT") == 0
+        if action == "worker_exit":
+            old.kill()
+            old.wait()
+        with pytest.raises(RuntimeError):
+            candidate.send_step(0, 0)
+        reference.send(0, spec("RESET-NEXT"))
+        compare(receive(candidate), receive(reference))
+        assert openings.count("RESET-NEXT") == 2 and not candidate.pending
+        assert (candidate.envs[0]._proc.p.pid == old.pid) == (action == "reuse")
+        for world in (candidate, reference):
+            world.send_step(0, 0)
+        compare(receive(candidate), receive(reference))
+
+
+def test_episode_gc_cooldown_and_ineffective_recovery(monkeypatch):
+    from sts2env import env as module
+    from types import SimpleNamespace
+
+    world = object.__new__(module.VecEnv)
+    world.envs = [SimpleNamespace(_proc=SimpleNamespace(p=SimpleNamespace(pid=23)))]
+    world._group_memory = SimpleNamespace(pressured=lambda: False)
+    world._trim_anon_kib, world._recycle_anon_kib = 512 * 1024, 560 * 1024
+    world._trim_after, world._trim_misses, world._reset_after_gc = [0.], [0], {}
+    monkeypatch.setattr(module, "_anon_kib", lambda pid: 561 * 1024)
+    req = {"op": "reset", "seed": "cooldown"}
+    dispatch, replaced = [], []
+    monkeypatch.setattr(world, "_send_reset", lambda i, r: dispatch.append(r))
+    monkeypatch.setattr(world, "_replace_at_reset", lambda i, used, why: replaced.append(why))
+    receipt = b'{"op":"episode_reset_ready","committed_before":1,"committed_after":1,"pause_ms":1,"gc_ms":1}'
+    assert world._prepare_actor_reset(0, req)
+    world._finish_actor_reset(0, receipt)
+    assert dispatch == [req] and not replaced
+    assert not world._prepare_actor_reset(0, req) and not replaced
+    world._trim_after[0] = 0.
+    assert world._prepare_actor_reset(0, req)
+    world._finish_actor_reset(0, receipt)
+    assert dispatch == [req, req] and replaced == ["post_gc"]
+
+
+def test_episode_gc_distinguishes_file_cache_from_group_pressure(tmp_path, monkeypatch):
+    from io import StringIO
+    from sts2env import env as module
+
+    gib = 2**30
+    monitor = module._GroupMemory()
+    monitor.groups = [tmp_path]
+    clock = [100.]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "open", lambda path: StringIO("MemAvailable: 83886080 kB\n"), raising=False)
+    def put(name, value):
+        (tmp_path / name).write_text(str(value))
+    put("memory.max", 174 * gib)
+    put("memory.high", "max")
+    put("memory.current", 171 * gib)
+    put("memory.stat", f"inactive_file {23 * gib}")
+    put("memory.events", "high 0\nmax 0\noom 0\noom_kill 0")
+    put("memory.pressure", "full avg10=0.00 avg60=0.00 avg300=0.00 total=0")
+    assert not monitor.pressured()
+    clock[0] += 2
+    put("memory.events", "high 0\nmax 1\noom 0\noom_kill 0")
+    assert monitor.pressured()
+    clock[0] += 12
+    assert not monitor.pressured()
+    clock[0] += 2
+    put("memory.stat", "inactive_file 0")
+    assert monitor.pressured()
+    clock[0] += 2
+    put("memory.stat", f"inactive_file {23 * gib}")
+    put("memory.pressure", "full avg10=2.00 avg60=0.00 avg300=0.00 total=10000")
+    assert monitor.pressured()
+
+
 @pytest.mark.parametrize("trim,recycle,engine", [(-1, 560, "csharp"), (512, 0, "csharp"),
                                               (560, 560, "csharp"), (512, 560, "rust")])
 def test_actor_rejects_invalid_trim_threshold(trim, recycle, engine):
@@ -351,7 +458,8 @@ def test_remote_tpu_uses_learner_game_count_by_default(tmp_path, monkeypatch):
     remote = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(remote)
     config = tmp_path / "learner.json"
-    config.write_text(json.dumps({"actors": 8, "envs_per_actor": 30}))
+    config.write_text(json.dumps({"actors": 8, "envs_per_actor": 30, "cuda_collector_actors": 4,
+                                  "cuda_collector_envs": 24}))
     load_config = TrainConfig.from_args
     loaded = []
 
@@ -370,7 +478,9 @@ def test_remote_tpu_uses_learner_game_count_by_default(tmp_path, monkeypatch):
     monkeypatch.setattr(TrainConfig, "from_args", staticmethod(capture_config))
     monkeypatch.setattr(remote, "load_token", before_connect)
     monkeypatch.setenv("PJRT_DEVICE", "TPU")
-    for device, override, expected in (("tpu", [], (1, 240)), ("tpu", ["--envs", "200"], (1, 200)), ("cpu", [], (10, 20))):
+    for device, override, expected in (("tpu", [], (1, 240)), ("tpu", ["--envs", "200"], (1, 200)),
+                                       ("cpu", [], (10, 20)), ("cuda", [], (4, 24)),
+                                       ("cuda", ["--actors", "6", "--envs", "30"], (6, 30))):
         monkeypatch.setattr(sys, "argv", [str(script), "--config", str(config), "--run-dir", str(tmp_path),
                                         "--host", "127.0.0.1", "--port", "1", "--token-file", "unused",
                                         "--device", device, *override])

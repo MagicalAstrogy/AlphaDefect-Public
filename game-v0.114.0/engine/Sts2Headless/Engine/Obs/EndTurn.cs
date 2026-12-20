@@ -42,7 +42,7 @@ public sealed partial class Observation
     /// </summary>
     internal readonly record struct CandFx(float Imm, bool Attack, int HandDelta, float Plating, bool Intangible, int Buffer, float BlockBoost = 0, IReadOnlyCollection<CardModel>? Gone = null,
                                            // 格式 29（R3-格式29规格.md 第四节）：这一步在预演之外已经掉的血、直接打死的敌人、新加的荆棘、挂上 THE_GAMBIT、打出的牌
-                                           float SelfLoss = 0, IReadOnlyCollection<Creature>? Dead = null, float Thorns = 0, bool Gambit = false, CardModel? Played = null);
+                                           float SelfLoss = 0, IReadOnlyCollection<Creature>? Dead = null, float Thorns = 0, bool Gambit = false, CardModel? Played = null, float HpGain = 0);
     /// <summary>F113：这回合结束会因为佩尔之眼（本回合一张牌都没打）多一个回合。出牌候选打出一张牌就没有这个额外回合，改用 _lossAfterNoExtra。</summary>
     static bool PaelsExtraTurn;
     /// <summary>F113：现在有佩尔之眼的额外回合时，“打出一张牌、额外回合没了”的回合结束预演（出牌候选的 10 用）。</summary>
@@ -805,7 +805,7 @@ public sealed partial class Observation
                     if (!(hc != null && (ReferenceEquals(hc, gone) || ReferenceEquals(hc, fx.Played) || (fx.Gone?.Contains(hc) ?? false)))) hand += Self(HandAdj(v, hc, fx), bl);
                 block += (frost - frostPassive) * (1 + fx.BlockBoost);
                 foreach (var (v, bl, src) in lateSeq) if (!(src != null && (fx.Dead?.Contains(src) ?? false))) hand += Self(v, bl);
-                if (doomP > 0 && me.Creature.CurrentHp - fx.SelfLoss - loss <= doomP) dead = true;     // 合并后核对 5.1：扣掉这一步在预演之外的自伤
+                if (doomP > 0 && me.Creature.CurrentHp + fx.HpGain - fx.SelfLoss - loss <= doomP) dead = true;     // 合并后核对 5.1：扣掉这一步在预演之外的自伤
                 float th = thorns + (V29 ? fx.Thorns : 0);
                 var bk = back;
                 if (fx.Thorns > 0) { bk = new Dictionary<Creature, float>(); foreach (var f in foes) bk[f] = HitDmg(cs, f, me.Creature, (decimal)th, MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered, null); }
@@ -853,7 +853,7 @@ public sealed partial class Observation
                 l29Hand = hand; l29Foe = foe; l29Mhl = mhl; l29Block = blockAfter; l29Clay = clayEnd;
                 // 必死（THE_GAMBIT、玩家灾厄）：主调用返回现在的生命（玩家 17 的口径）；出牌候选（fx.Played）返回不小于最大生命，
                 // 候选侧再加这一步的自伤、NOT_YET 按回血后的生命算候选 11 时都仍判死（合并后核对 5.1：原来返回现在的生命，NOT_YET 的候选 11 成了回血量）
-                return dead ? (fx.Played != null ? Math.Max(loss, me.Creature.MaxHp) : me.Creature.CurrentHp) : loss;
+                return dead ? (fx.Played != null ? Math.Max(loss, me.Creature.MaxHp) : me.Creature.CurrentHp + fx.HpGain) : loss;
             }
             if (V29)
             {

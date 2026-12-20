@@ -171,6 +171,28 @@ public static class Server
                     if (run == null || decision == null) throw new InvalidOperationException("尚未 reset");
                     reply = SnapshotReply(req.GetProperty("slot").GetInt32());
                 }
+                else if (op == "prepare_episode_reset")
+                {
+                    // This is a maintenance receipt. Only the subsequent reset starts a game.
+                    run?.Dispose();
+                    run = null;
+                    decision = null;
+                    lastReset = null;
+                    tape.Clear();
+                    RunSession.FinishPreviousRun();
+                    long committedBefore = GC.GetGCMemoryInfo().TotalCommittedBytes;
+                    var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                    elapsed.Stop();
+                    var info = GC.GetGCMemoryInfo();
+                    double pauseMs = 0;
+                    foreach (var pause in info.PauseDurations) pauseMs += pause.TotalMilliseconds;
+                    reply = JsonSerializer.SerializeToUtf8Bytes(new {
+                        op = "episode_reset_ready", committed_before = committedBefore,
+                        committed_after = info.TotalCommittedBytes, gc_ms = elapsed.Elapsed.TotalMilliseconds,
+                        pause_ms = pauseMs
+                    });
+                }
                 else if (op == "drop")
                 {
                     // 局面复制：丢掉一个槽位（带 "slot"）或全部槽位（不带），释放内存

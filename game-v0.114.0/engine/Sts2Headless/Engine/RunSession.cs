@@ -201,7 +201,7 @@ public sealed class RunSession : IDisposable
         return s;
     }
 
-    static RunSession Begin(Func<Task> setup, bool combatOnly)
+    internal static void FinishPreviousRun()
     {
         if (RunManager.Instance.IsInProgress)
         {
@@ -218,6 +218,11 @@ public sealed class RunSession : IDisposable
             _abandonedChoices.Clear();
             Pump.Instance.RunUntilIdle();
         }
+    }
+
+    static RunSession Begin(Func<Task> setup, bool combatOnly)
+    {
+        FinishPreviousRun();
         ResetActionExecutor();
         RewardsFlow.Install();
         RewardsFlow.Reset();

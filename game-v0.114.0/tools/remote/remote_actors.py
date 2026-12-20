@@ -41,9 +41,9 @@ def main() -> None:
     ap.add_argument("--host", required=True)
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--token-file", required=True)
-    ap.add_argument("--actors", type=int, help="Number of actor processes (default 1 on a TPU, otherwise 10)")
+    ap.add_argument("--actors", type=int, help="Actor count (TPU 1, CUDA from collector config, CPU 10)")
     ap.add_argument("--envs", type=int,
-                    help="Games per actor. A single TPU defaults to the learner's total game count. Other devices default to 20.")
+                    help="Games per actor (TPU learner total, CUDA from collector config, CPU 20)")
     ap.add_argument("--rank0", type=int, default=100)
     # 本机权重文件（采集进程与评测读它）：同一台机器上同时有两条训练线的采集时各用各的（储君为 /dev/shm/sts2rl_regent.pt）；默认同原来
     ap.add_argument("--weights", default="")
@@ -61,12 +61,8 @@ def main() -> None:
     a = ap.parse_args()
     if a.trajectory_compression_level is None:
         a.trajectory_compression_level = 6 if a.device == "tpu" else 1
-    if a.actors is None:
-        a.actors = 1 if a.device == "tpu" else 10
-    if a.actors < 1:
-        ap.error("--actors must be positive")
     if a.device == "tpu":
-        if a.actors != 1:
+        if a.actors not in (None, 1):
             ap.error("A single-chip TPU has one PJRT owner. Use --actors 1 and set parallel games with --envs")
         if importlib.util.find_spec("torch_xla") is None:
             ap.error("--device tpu requires a matching PyTorch and torch-xla[tpu] installation")
@@ -74,13 +70,29 @@ def main() -> None:
             ap.error("--device tpu requires PJRT_DEVICE=TPU")
     run_dir = Path(a.run_dir).expanduser(); run_dir.mkdir(parents=True, exist_ok=True)
     cfg = TrainConfig.from_args(["--config", a.config, "--run-dir", str(run_dir)])
-    if a.envs is None:
-        a.envs = cfg.actors * cfg.envs_per_actor if a.device == "tpu" else 20
-    if a.envs < 1:
-        ap.error("--envs must be positive")
-    cfg.actors, cfg.envs_per_actor, cfg.room_log = a.actors, a.envs, 0.0
     import torch
     cfg.actor_device = ("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device
+    if cfg.actor_device == "cuda":
+        defaults = (cfg.cuda_collector_actors, cfg.cuda_collector_envs)
+    elif cfg.actor_device == "tpu":
+        defaults = (1, cfg.actors * cfg.envs_per_actor)
+    else:
+        defaults = (10, 20)
+    if a.actors is None:
+        a.actors = defaults[0]
+    if a.envs is None:
+        a.envs = defaults[1]
+    if a.actors < 1 or a.envs < 1:
+        ap.error("--actors and --envs must both be positive")
+    cfg.actors, cfg.envs_per_actor, cfg.room_log = a.actors, a.envs, 0.0
+    if cfg.actor_device == "cuda":
+        if cfg.cuda_collector_clr_processor_count == 0:
+            os.environ.pop("DOTNET_PROCESSOR_COUNT", None)
+        elif cfg.cuda_collector_clr_processor_count > 0:
+            os.environ["DOTNET_PROCESSOR_COUNT"] = str(cfg.cuda_collector_clr_processor_count)
+        if cfg.collector_cuda_mps:
+            from sts2rl.cuda_mps import enable
+            enable(run_dir)
     if a.actor_threads is not None:
         cfg.actor_threads = a.actor_threads
     token = load_token(a.token_file)

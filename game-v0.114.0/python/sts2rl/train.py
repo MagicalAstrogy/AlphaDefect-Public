@@ -14,7 +14,7 @@ import shutil
 import signal
 import sys
 import time
-from collections import deque
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +25,7 @@ from sts2env.protocol import FORMAT_VERSION, DecisionKind, TokenKind, Zone, form
 import threading
 
 from .actor import DECK_BINS, MODE_COMBAT, MODE_RUN, deck_bin, merge_counts, run_actor
+from .actor import downfall_temperatures, tempered_run_logits
 from .affinity import local_process
 from .archetypes import (FORESTCRAFT_ID, PHASE_SHADOWVERSE_BOSSES, _atomic_write_json, ensure_archetype_state,
                          load_archetype_state, normalize_character, state_path)
@@ -35,7 +36,8 @@ from .config import TrainConfig
 from .checkpoint_io import BufferedCheckpointWriter
 from .distill import DistillBuffer
 from .downfall import (ACT_OF, FOCUS_KIND, RUN_KIND, RUN_TRAIN_SEED_PREFIX, data_path, file_sha256,
-                       native_run_result, native_run_route, run_assessment_cases, training_roots)
+                       native_run_result, native_run_route, practice_kind, practice_settings, run_assessment_cases, training_roots)
+from .opening_policy import ActAudit, audit_groups, configured_temperature, opening_rows, policy_logits
 from .features import Ragged, collate_ragged
 from .catalog import Catalog
 from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, checkpoint_content_names, load_state, packed_candidate_meta, packed_meta, use_tf32, zero_new_vocab
@@ -78,6 +80,225 @@ class InductorForward:
         return output
 
 
+def policy_js4(logits, target):
+    """Four times Jensen-Shannon divergence per row, bounded even at disjoint support.
+
+    The gradient through the midpoint cancels because both distributions have
+    unit mass. Keep padding at zero throughout, including in the backward pass.
+    """
+    lp = F.log_softmax(logits.float(), dim=-1)
+    prob = lp.exp()
+    log_mid = ((prob.detach() + target) * .5).clamp_min(1e-38).log()
+    prior = torch.special.xlogy(target, target) - target * log_mid
+    current = prob * (lp.masked_fill(prob == 0., 0.) - log_mid)
+    return 2 * (prior + current).sum(-1)
+
+
+def route_advice(data, eligible, vocab):
+    """Public candidate offsets for a training-only target, indexed like Ragged.select."""
+    from sts2env.protocol import ActionKind as A
+    width = int(np.diff(data.cand_off).max(initial=1))
+    delta = np.zeros((len(data), width), dtype=np.float32)
+    for i in np.flatnonzero(eligible & np.isin(data.header[:, 1], [DecisionKind.MAP, DecisionKind.SHOP])):
+        j, end = data.cand_off[i:i + 2]
+        ci = data.cand_ints[j:end]
+        if len(ci) < 2:
+            continue
+        a, b = data.tok_off[i:i + 2]
+        if data.header[i, 1] == DecisionKind.MAP:
+            positions = np.flatnonzero(ci[:, 0] == A.MAP_MOVE)
+            if len(positions) < 2:
+                continue
+            targets = a + ci[positions, 2]
+            if (min(targets) < a or max(targets) >= b
+                    or not (data.tok_ints[targets, 0] == TokenKind.ROUTE_SUMMARY).all()):
+                continue
+            info = data.tok_feats[targets]
+            hp = int(data.header[i, 8]) / max(1, int(data.header[i, 9]))
+            danger = np.maximum(0., info[:, 18] + .3 * info[:, 19] - 3.8 * hp)
+            score = 2.55 * info[:, 3].astype(np.float64) - 4 * danger
+            delta[i, positions] = score - score.max()
+        else:
+            for k in np.flatnonzero(ci[:, 0] == A.BUY):
+                vid = ci[k, 3]
+                if vid == 0 and 0 <= ci[k, 1] < b - a:
+                    vid = data.tok_ints[a + ci[k, 1], 1]
+                if 0 < vid < len(vocab) and vocab[vid].startswith('RELIC.'):
+                    delta[i, k] = 2.
+        if np.ptp(delta[i, :len(ci)]) < 1e-5:
+            delta[i] = 0.
+    return delta
+
+
+def guide_weight(strength, until, version, fade=100):
+    if not until:
+        return strength
+    return strength * max(0., min(1., (until - version) / fade))
+
+
+def guide_objective(logits, teacher_logits, offsets, anchor, advice):
+    """Apply the loss to raw logits without changing the PPO sampling law or reward."""
+    with torch.no_grad():
+        target = teacher_logits.float()
+        if offsets is not None:
+            delta = offsets[:, :target.shape[1]]
+            changed = delta.ne(0).any(-1)
+            target = target + delta
+        else:
+            changed = torch.zeros_like(target[:, 0], dtype=torch.bool)
+        probabilities = target.softmax(-1)
+    js = policy_js4(logits, probabilities)
+    loss = ((anchor + changed.float() * advice) * js).mean()
+    with torch.no_grad():
+        hit = logits.argmax(-1) == probabilities.argmax(-1)
+        multi = torch.isfinite(logits).sum(-1) >= 2
+        stats = torch.stack((js.sum(), multi.sum(), (hit & multi).sum(), changed.sum(),
+                             (js * changed).sum(), (hit & changed).sum(), loss.detach(), js.new_ones(())))
+    return loss, stats
+
+
+def make_ema_guide(cfg, net, ema, device):
+    if cfg.downfall_response_block < 0 or cfg.downfall_advice_until < 0:
+        raise ValueError("Downfall reporting interval and advice end must be nonnegative")
+    weights = (cfg.downfall_ema_js, cfg.downfall_route_js)
+    if not all(np.isfinite(x) and x >= 0 for x in weights):
+        raise ValueError("Invalid Downfall guide coefficient")
+    if not cfg.downfall_full_run or not any(weights):
+        return None
+    if ema is None or cfg.sf_adam or cfg.sf_muon:
+        raise ValueError("Downfall policy guidance needs the standard EMA")
+    # Keep model initialization independent of all sampling and shuffling RNGs.
+    with torch.random.fork_rng(devices=[]):
+        guide = PolicyValueNet(cfg.model).to(device).eval().requires_grad_(False)
+    guide.fast = net.fast
+    if guide.fast and cfg.learner_varlen_flash and cfg.learner_bf16 and not cfg.learner_compile:
+        guide.enable_varlen_flash(device)
+    return guide
+
+
+def mentor_action_classes(data, eligible):
+    """Map each candidate to the public equivalence classes used by greedy play.
+
+    A cheap necessary-condition check avoids constructing observation views
+    for the many rows with no repeated card, relic or action to inspect.
+    """
+    from .greedy import equivalence_classes
+    from sts2env.protocol import Obs
+    size = np.diff(data.cand_off)
+    width = int(size.max(initial=1))
+    first = np.broadcast_to(np.arange(width, dtype=np.int32), (len(data), width)).copy()
+    if not len(data.cand_ints):
+        return first
+    ci = data.cand_ints
+    row = np.repeat(np.arange(len(data), dtype=np.int64), size)
+    token = ci[:, 1]
+    vocab = np.full(len(ci), -1, dtype=np.int64)
+    src = token >= 0
+    vocab[src] = data.tok_ints[data.tok_off[row[src]] + token[src], 1]
+    # A collision here only requests a full comparison. Equivalent actions
+    # must share all these fields, and only the original comparator merges.
+    key = (((row * 32 + ci[:, 0]) * 4096 + ci[:, 2]) * 16384 + ci[:, 3]) * 16384 + vocab
+    order = key.argsort(kind="stable")
+    repeat = order[1:][key[order[1:]] == key[order[:-1]]]
+    for i in np.unique(row[repeat]):
+        if not eligible[i]:
+            continue
+        a, b = data.tok_off[i:i + 2]
+        c, d = data.cand_off[i:i + 2]
+        o = Obs(data.header[i], data.tok_ints[a:b], data.tok_feats[a:b],
+                data.tok_priv[a:b], ci[c:d], data.cand_feats[c:d])
+        first[i, :d - c] = equivalence_classes(o)
+    return first
+
+
+def sharpen_mentor(logits, classes, temperature):
+    """Cool probabilities of action classes without changing the teacher's greedy choice.
+
+    Give every member the same log-mass adjustment. Within each class its
+    original conditional probabilities stay unchanged. Padded positions retain
+    -inf. This target is used only for the reference loss.
+    """
+    if temperature == 1.:
+        return logits
+    if not 0. < temperature < 1.:
+        raise ValueError("downfall_mentor_temperature must be in (0, 1]")
+    raw = logits.float()
+    ids = classes[:, :raw.shape[1]].long()
+    probability = raw.softmax(-1)
+    grouped = torch.zeros_like(raw).scatter_add_(1, ids, probability)
+    log_mass = grouped.gather(1, ids).clamp_min(1.e-38).log()
+    return raw + (1. / temperature - 1.) * log_mass
+
+
+def mentor_loss(scores, mentor_scores, macro, combat_scale, macro_scale):
+    """Regularize raw public action scores, before any behavior temperatures.
+
+    JS is useful for very different policies. A small logarithmic KL term
+    still has a gradient when finite logits saturate on opposite actions.
+    """
+    with torch.no_grad():
+        target = mentor_scores.float().softmax(-1)
+    js = policy_js4(scores, target)
+    lp = F.log_softmax(scores.float(), -1).masked_fill(target == 0., 0.)
+    divergence = (torch.special.xlogy(target, target) - target * lp).sum(-1)
+    robust = .85 * js + .15 * torch.log1p(divergence.clamp_min(0.))
+    weight = torch.where(macro, macro_scale, combat_scale)
+    loss = (weight * robust).mean()
+    with torch.no_grad():
+        valid = torch.isfinite(scores).sum(-1) > 1
+        agrees = mentor_scores.argmax(-1) == scores.argmax(-1)
+        parts = []
+        for mask in (valid & ~macro, valid & macro):
+            parts.extend((mask.sum(), (agrees & mask).sum(), (js * mask).sum(), (robust * mask).sum()))
+        stats = torch.stack((*parts, loss.detach(), loss.new_ones(())))
+    return loss, stats
+
+
+def mentor_strength(cfg, version):
+    """Fade the fixed reference smoothly. On expiry, PPO and EMA training continue."""
+    if not 0. < getattr(cfg, "downfall_mentor_temperature", 1.) <= 1.:
+        raise ValueError("downfall_mentor_temperature must be in (0, 1]")
+    fade = cfg.downfall_mentor_fade
+    if fade <= 0 or cfg.downfall_mentor_until < 0:
+        raise ValueError("Invalid Downfall mentor window")
+    coefs = (cfg.downfall_mentor_combat, cfg.downfall_mentor_macro)
+    if not all(np.isfinite(v) and v >= 0 for v in coefs):
+        raise ValueError("Invalid Downfall mentor coefficient")
+    return tuple(guide_weight(v, cfg.downfall_mentor_until, version, fade) for v in coefs)
+
+
+def load_mentor(cfg, net, device, version):
+    """A frozen policy reference. No critic, actor, EMA or optimizer parameters are replaced."""
+    if not cfg.downfall_full_run or not any(mentor_strength(cfg, version)):
+        return None
+    if not cfg.downfall_mentor or not cfg.downfall_mentor_sha256:
+        raise ValueError("Downfall mentor needs a weight file and its SHA-256")
+    path = data_path(cfg.downfall_mentor)
+    if file_sha256(path) != cfg.downfall_mentor_sha256:
+        raise ValueError("Unexpected Downfall mentor SHA-256")
+    weights = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+    if not all(torch.is_tensor(x) and torch.isfinite(x).all() for x in weights.values()):
+        raise ValueError("Invalid Downfall mentor weights")
+    with torch.random.fork_rng(devices=[]):
+        teacher = PolicyValueNet(cfg.model).eval().requires_grad_(False)
+        teacher.load_state_dict(weights, strict=True)
+        teacher.to(device)
+    teacher.fast = net.fast
+    if teacher.fast and cfg.learner_varlen_flash and cfg.learner_bf16 and not cfg.learner_compile:
+        teacher.enable_varlen_flash(device)
+    return teacher
+
+
+def mentor_summary(stats, scale, digest):
+    counts = stats.tolist()
+    result = dict(sha256=digest, loss=counts[-2] / max(counts[-1], 1))
+    for idx, name in enumerate(("combat", "macro")):
+        n, hit, js, divergence = counts[4 * idx:4 * idx + 4]
+        result[name] = dict(scale=scale[idx], multi=int(n), agreement=hit / max(n, 1),
+                            js4=js / max(n, 1), discrepancy=divergence / max(n, 1))
+    return result
+
+
 def publish(net, path: Path, version: int, progress: float, shaping: float = 0.0, extra: dict | None = None,
             *, actor_weights_only: bool = False) -> bytes | None:
     """extra：随权重一起发给采集进程的其他内容（胜率势能的模型与系数，决策记录 189）。"""
@@ -94,7 +315,51 @@ def publish(net, path: Path, version: int, progress: float, shaping: float = 0.0
     return None
 
 
-def gae(values: np.ndarray, rewards: np.ndarray, gamma: float, lam: float, cut: np.ndarray | None = None, boot: float = 0.0,
+def downfall_trace_params(cfg):
+    """Return the two combat trace factors for Downfall or None for the original scalar GAE."""
+    if not cfg.downfall_full_run or cfg.downfall_turn_trace is None or cfg.downfall_turn_trace == []:
+        return None
+    pair = cfg.downfall_turn_trace
+    if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+            or any(isinstance(v, bool) or not isinstance(v, (float, int)) or not 0. <= v <= 1. for v in pair)):
+        raise ValueError("downfall_turn_trace needs [in_turn_lambda, turn_boundary_lambda] in [0, 1]")
+    if cfg.combat_fight_boot and cfg.combat_fight_boot_map and cfg.combat_fight_center:
+        raise ValueError("combat_fight_center assumes constant trace decay")
+    return tuple(map(float, pair))
+
+
+def combat_trace(ragged, default, params):
+    """Vary the carry of the *next* TD residual, never the discount on the reward.
+
+    Use the observed turn counter, since END_TURN can itself require more
+    player decisions. Preserve the ordinary scalar trace across transitions
+    to another room, the second boss of a drill and non-combat steps.
+    """
+    if params is None:
+        return default
+    within, boundary = params
+    header = ragged.header
+    carry = np.full(len(header), default, dtype=np.float64)
+    if len(header) < 2:
+        return carry
+    fighting = header[:, 11] != 0
+    same = fighting[1:] & fighting[:-1]
+    for field in (6, 7, 23, 24):  # act, floor, practice stage, bosses already cleared
+        same &= header[:-1, field] == header[1:, field]
+    ids = np.flatnonzero(same)
+    if len(ids):
+        # GLOBAL is the first token of every nonterminal native frame.
+        starts = ragged.tok_off[:-1]
+        if np.any(ragged.tok_ints[starts, 0] != TokenKind.GLOBAL):
+            raise ValueError("Missing global token in a Downfall combat batch")
+        turns = ragged.tok_feats[starts, 9]
+        change = turns[ids + 1] - turns[ids]
+        carry[ids[change == 0]] = within
+        carry[ids[change > 0]] = boundary
+    return carry
+
+
+def gae(values: np.ndarray, rewards: np.ndarray, gamma: float, lam: float | np.ndarray, cut: np.ndarray | None = None, boot: float = 0.0,
         nv: np.ndarray | None = None, luck: list | None = None) -> tuple[np.ndarray, np.ndarray]:
     """单条轨迹或整局的一段；boot 为最后一步之后那一步的价值（对局结束为 0，整局中途送出的段为下一段第一步的价值）。
     cut 为 True 的步（强制探索改过的离策略步）：前面各步的优势到这一步截断，用它的价值估计自举。
@@ -111,8 +376,11 @@ def gae(values: np.ndarray, rewards: np.ndarray, gamma: float, lam: float, cut: 
         next_v = np.where(m, nv, next_v)
     delta = rewards + gamma * next_v - values
     adv = np.zeros(n, np.float32); acc = 0.0
+    variable = isinstance(lam, np.ndarray)
+    if variable and lam.shape != (n,):
+        raise ValueError("Expected one GAE trace factor per transition")
     for i in range(n - 1, -1, -1):
-        acc = delta[i] + gamma * lam * acc
+        acc = delta[i] + gamma * (lam[i] if variable else lam) * acc
         adv[i] = acc
         if cut is not None and cut[i]:
             acc = 0.0
@@ -376,11 +644,35 @@ def fight_end_center(trajs, advs, rets, cuts, gl: float, min_n: int = 32) -> dic
     return {int(a): [len(v), round(float(np.mean(v)), 4)] for a, v in sorted(by.items())}
 
 
+def normalize_policy_advantages(adv, fresh, macro, legacy, det, *, run_rows=None):
+    """Keep the existing PPO masks, optionally scaling each combat task separately.
+
+    The practice critic predicts a fight reward, while the run critic predicts
+    the rest of a climb. Use the pooled estimate if a task supplied fewer than
+    64 rows, since very small groups can come from one short combat.
+    """
+    noncombat = fresh & macro & ~legacy
+    combat = fresh & ~macro & ~det
+    groups = (noncombat, combat)
+    if run_rows is not None:
+        run = combat & run_rows
+        practice = combat & ~run_rows
+        if min(np.count_nonzero(run), np.count_nonzero(practice)) >= 64:
+            groups = (noncombat, run, practice)
+    result = np.zeros_like(adv)
+    for group in groups:
+        if group.any():
+            values = adv[group]
+            result[group] = (values - values.mean()) / (values.std() + 1e-8)
+    return result
+
+
 def gae_macro(values: np.ndarray, rewards: np.ndarray, macro: np.ndarray, lam: float, adv: np.ndarray, ret: np.ndarray, cut: np.ndarray | None = None,
-              boot: float = 0.0) -> None:
+              boot: float = 0.0, *, cand_off: np.ndarray | None = None) -> None:
     """整局里的非战斗决策：只沿这些决策的序列算优势（γ=1），两个决策之间所有步的奖励（爬层、过 Boss、牌组打分）
     并到前一个决策上，直接改写 adv、ret 里这些步的值。战斗步保持逐步的 GAE。
-    boot 同 gae：整局分段时下一段总从选路线决策开始，它的价值也就是这一段最后一个决策之后那个决策的价值。"""
+    boot 同 gae：整局分段时下一段总从选路线决策开始，它的价值也就是这一段最后一个决策之后那个决策的价值。
+    给出候选偏移量时，只在跨过有选择的界面时衰减。单选界面的奖励和价值目标仍计入。"""
     idx = np.flatnonzero(macro)
     if not len(idx):
         return
@@ -388,12 +680,15 @@ def gae_macro(values: np.ndarray, rewards: np.ndarray, macro: np.ndarray, lam: f
     R = cs[np.append(idx[1:], len(rewards))] - cs[idx]
     v = values[idx].astype(np.float64)
     delta = R + np.append(v[1:], boot) - v
+    choices = np.diff(cand_off)[idx] > 1 if cand_off is not None else None
     acc = 0.0
     for j in range(len(idx) - 1, -1, -1):
-        acc = delta[j] + lam * acc
+        acc = delta[j] + acc
         adv[idx[j]] = acc
         if cut is not None and cut[idx[j]]:
             acc = 0.0
+        elif choices is None or choices[j]:
+            acc *= lam
     ret[idx] = adv[idx] + values[idx]
 
 
@@ -437,7 +732,7 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
         if cfg.macro_seg_adv:       # 按段自举（决策记录 269）：这一段的局外优势现在就按不跨段的办法算好，最后一段的 boot 为 0
             a_ = np.zeros(len(idx), np.float32); r_ = np.zeros(len(idx), np.float32)
             gae_macro(piece["values"], piece["R"].astype(np.float32), np.ones(len(idx), bool), cfg.macro_lam, a_, r_, piece["forced"],
-                      float(item.get("boot", 0.0)))
+                      float(item.get("boot", 0.0)), cand_off=piece["ragged"].cand_off if getattr(cfg, "macro_choice_trace", False) else None)
             piece["adv"], piece["ret"] = a_, r_
         item["fresh"][idx] = False
     else:
@@ -462,16 +757,22 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
         pieces, boot = ready
     else:
         pieces = pending.pop(gid)["pieces"]
+        if item.get("lossy_transport") and (not ent["contiguous"] or ent["received"] != item.get("run_len")):
+            # Cross-segment GAE needs uninterrupted rewards. Keep already released complete prefixes.
+            item["gap_macro_rows"] = sum(len(p["values"]) for p in pieces)
+            return None
     if not pieces:
         return None
     cat = lambda k: np.concatenate([p[k] for p in pieces])
     v, R, forced = cat("values"), cat("R"), cat("forced")
+    ragged = Ragged.concat([p["ragged"] for p in pieces])
     n = len(v)
     if cfg.macro_seg_adv:
         adv, ret = cat("adv"), cat("ret")
     else:
         adv = np.zeros(n, np.float32); ret = np.zeros(n, np.float32)
-        gae_macro(v, R.astype(np.float32), np.ones(n, bool), cfg.macro_lam, adv, ret, forced, boot)
+        gae_macro(v, R.astype(np.float32), np.ones(n, bool), cfg.macro_lam, adv, ret, forced, boot,
+                  cand_off=ragged.cand_off if getattr(cfg, "macro_choice_trace", False) else None)
     vers = cat("vers")
     outcome = "stuck" if item.get("stuck") else "win" if item.get("win") else "loss"
     if early:
@@ -482,7 +783,7 @@ def macro_defer(item: dict, pending: dict, version: int, cfg) -> dict | None:
         outcome = "mid_" + outcome
     result = {"deferred": True, "segment": True, "mode": MODE_RUN, "remote": item.get("remote", False), "len": n,
             "macro_outcome": outcome,
-            "ragged": Ragged.concat([p["ragged"] for p in pieces]), "actions": cat("actions"), "logp": cat("logp"), "logp_mu": cat("logp_mu"),
+            "ragged": ragged, "actions": cat("actions"), "logp": cat("logp"), "logp_mu": cat("logp_mu"),
             "forced": forced, "anc": cat("anc"), "values": v, "rewards": R.astype(np.float32), "vers": vers, "macro": np.ones(n, bool),
             "adv": adv, "ret": ret, "boot": boot, "sig": cat("sig"),
             "fresh": (version - vers >= 0) & (version - vers <= cfg.macro_defer_lag)}
@@ -851,6 +1152,9 @@ def _limit_cuda_memory(device, limit_mib):
 
 def main(argv=None):
     cfg = TrainConfig.from_args(argv)
+    if cfg.learner_cuda_mps and cfg.learner_device == "cuda":
+        from .cuda_mps import enable
+        enable(cfg.run_dir)
     if cfg.learner_cuda_allocator_mib < 0:
         raise SystemExit("learner_cuda_allocator_mib must be nonnegative")
     if cfg.checkpoint_write_ahead < 0:
@@ -858,6 +1162,9 @@ def main(argv=None):
     cfg.character = normalize_character(cfg.character)
     practice_enabled = bool(cfg.downfall_combat_bank)
     whole_run = cfg.downfall_full_run
+    turn_trace = downfall_trace_params(cfg)
+    run_temperatures = downfall_temperatures(cfg) if whole_run else None
+    opening_t = configured_temperature(cfg)
     focused = practice_enabled and not whole_run
     if whole_run:
         if (cfg.character != FORESTCRAFT_ID or cfg.rolling_archetypes
@@ -873,11 +1180,10 @@ def main(argv=None):
             raise ValueError("Mixed Downfall training requires a run_fraction strictly between 0 and 1")
         if cfg.rolling_archetypes or cfg.shadowverse_boss_curriculum or cfg.train_bonus_hp:
             raise ValueError("Focused Downfall requires fixed archetypes and native player health")
-        if not 0 <= cfg.downfall_chain_fraction < 1:
-            raise ValueError("Downfall chain fraction must be in [0, 1)")
         bank_path = data_path(cfg.downfall_combat_bank)
         training_roots(bank_path)
         bank_sha = file_sha256(bank_path)
+        sampling = practice_settings(cfg, bank_sha)
     if cfg.value_probe and (cfg.value_probe_every < 1 or cfg.value_probe_grad_every < 1 or cfg.value_probe_samples < 1
                             or not 0 <= cfg.value_probe_episode_frac <= 1 or cfg.value_probe_max_gb <= 0):
         raise SystemExit("价值诊断的频率、样本数、空间上限须为正，整局抽样比例须在 [0,1]")
@@ -1174,6 +1480,10 @@ def main(argv=None):
         print(f"滑动平均权重：衰减 {cfg.ema_decay}，{'接着检查点里的' if ema_loaded is not None else '从当前参数起'}", flush=True)
     ema_state = lambda: {k: (ema[k].to(v.dtype) if k in ema else v).detach().cpu() for k, v in net.state_dict().items()}
 
+    mentor = load_mentor(cfg, net, device, version)
+    guide = make_ema_guide(cfg, net, ema, device)
+    guide_vocab = Catalog().vocab if guide is not None and cfg.downfall_route_js else None
+
     def sf_x_state() -> dict:
         """免调度的平均点 x（整个网络，CPU）：Adam 部分取 opt.x_state，Muon 管的二维权重取 muon.x_of；没开的部分就是当前参数。"""
         st = opt.x_state(net) if cfg.sf_adam else {k: v.detach().cpu() for k, v in net.state_dict().items()}
@@ -1222,8 +1532,7 @@ def main(argv=None):
             boss_stage = dict(kind=RUN_KIND, sha256=file_sha256(ckpt), assessment_sha256=run_bank_sha,
                               first_policy_version=version, first_policy_steps=total_steps)
         if practice_enabled:
-            boss_stage["boss_practice"] = dict(run_fraction=cfg.run_fraction, training_bank_sha256=bank_sha,
-                                              chain_fraction=cfg.downfall_chain_fraction)
+            boss_stage["boss_practice"] = dict(run_fraction=cfg.run_fraction, **sampling)
         else:
             boss_stage.pop("boss_practice", None)
         _atomic_write_json(run_dir / "downfall_run_start.json", boss_stage)
@@ -1231,13 +1540,13 @@ def main(argv=None):
         if boss_stage.get("kind") == FOCUS_KIND:
             if boss_stage["training_bank_sha256"] != bank_sha:
                 raise ValueError("The checkpoint uses a different Downfall training bank")
-            if boss_stage["chain_fraction"] != cfg.downfall_chain_fraction:
-                raise ValueError("The checkpoint uses a different Downfall chain fraction")
+            if (boss_stage["chain_fraction"] != cfg.downfall_chain_fraction
+                    or boss_stage.get("second_fraction", 0.0) != cfg.downfall_second_fraction):
+                raise ValueError("The checkpoint uses different Downfall practice fractions")
         else:
             if not ckpt.exists():
                 raise ValueError("Focused Downfall requires a Forestcraft checkpoint to continue")
-            boss_stage = dict(kind=FOCUS_KIND, sha256=file_sha256(ckpt), training_bank_sha256=bank_sha,
-                              chain_fraction=cfg.downfall_chain_fraction,
+            boss_stage = dict(kind=FOCUS_KIND, sha256=file_sha256(ckpt), **sampling,
                               first_policy_version=version, first_policy_steps=total_steps)
         _atomic_write_json(run_dir / "downfall_start.json", boss_stage)
     elif boss_stage:
@@ -1258,7 +1567,8 @@ def main(argv=None):
                         **({"co": {k: v.detach().cpu() for k, v in co.state_dict().items()}, "co_opt": co_opt.state_dict()} if co is not None else {}),
                         **({"fh_opt": fh_opt.state_dict(), "fh_sd": fh_sd.detach().cpu()} if fh_opt is not None else {})} or None
     shm = Path("/dev/shm") if Path("/dev/shm").exists() else run_dir
-    weights_path = shm / f"sts2rl_{os.getpid()}.pt"
+    suffix = f"_{run_dir.name}" if cfg.downfall_ppo_audit else ""
+    weights_path = shm / f"sts2rl_{os.getpid()}{suffix}.pt"
     # 分类价值头的换用比例（决策记录 261）：写在网络的缓冲里（随权重发给采集进程、存进检查点），每版按门槛决定升不升，见 config.hl_gate
     hl_ratio = None
     if cfg.model.value_hl:
@@ -1279,7 +1589,10 @@ def main(argv=None):
         actors.append(local_process(ctx, run_evaluator, (cfg, str(weights_path), str(run_dir), stop), daemon=False))
     for p in actors:
         p.start()
-    feeder = Feeder(out_q, int(cfg.prefetch_steps * cfg.batch_steps / cfg.queue_item_steps)) if cfg.prefetch_steps > 0 else None
+    if cfg.bridge_port and cfg.bridge_intake_queue_items > 0:
+        feeder = Feeder(out_q, cfg.bridge_intake_queue_items)
+    else:
+        feeder = Feeder(out_q, int(cfg.prefetch_steps * cfg.batch_steps / cfg.queue_item_steps)) if cfg.prefetch_steps > 0 else None
     bridge = None
     if cfg.bridge_port:
         # 双机协同：远程采集机的轨迹直接放进取数线程的本地缓冲（与本机采集进程的轨迹同等对待；缓冲满了就阻塞，对端被 TCP 反压挡住）
@@ -1288,7 +1601,9 @@ def main(argv=None):
             feeder = Feeder(out_q, q_items)
         # Existing collectors wait for the authenticated mirror even when the course is frozen.
         mirror_archetypes = cfg.rolling_archetypes or ((focused or whole_run) and arch_init is not None)
-        bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), feeder.buf.put, weights_path,
+        receive = feeder.buf.put_nowait if cfg.bridge_lossy_trajectories else feeder.buf.put
+        bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), receive, weights_path,
+                              drop_full=cfg.bridge_lossy_trajectories,
                               archetype_path=state_path(run_dir) if mirror_archetypes else None,
                               native_revision=trajectory_revision(cfg) if whole_run else None)
         bridge.set_version(version, wire)
@@ -1337,6 +1652,9 @@ def main(argv=None):
             # 全部过旧的局不参与学习，但结局照样计入统计（ended），统计才不偏向短局。
             trajs, ended, run_items, n_steps, dropped, stale, n_deferred = [], [], [], 0, 0, 0, 0
             whole_run_rows = []
+            practice_stats = defaultdict(Counter)
+            run_landmarks = Counter()
+            actor_fractions = {}
             long_kept = 0       # 超长局里本该判过旧、照样入训的步数（long_keep_steps）
             grp_acc: dict = {}
             if cfg.macro_cross_segment:      # 太久等不到最后一段的整局（采集端重启、连接断开）丢掉
@@ -1348,6 +1666,7 @@ def main(argv=None):
             # 落后版本数的拆分（决策记录 196，只统计）：actor 为送出时采集进程已落后几版（v_send − 该步版本），queue 为送出到收到之间又过了几版
             # （收到时版本 − v_send，含采集进程在队列满时的阻塞）；按步计数。rank 为各采集进程 [收到步数, 过旧步数, 等待秒数合计（按步）]
             lag_split = {k: {"actor": np.zeros(LAG_BINS, np.int64), "queue": np.zeros(LAG_BINS, np.int64)} for k in ("local", "remote")}
+            gap_macro_rows = 0
             rank_lag: dict[int, list[float]] = {}
             # 各类练习这一批的 [结束局数, 收到步数, 入训步数, 胜场, 战损合计（战斗练习：血量变化占最大生命，负为掉血）]（决策记录 197，只统计）
             cur: dict[str, list[float]] = {}
@@ -1377,10 +1696,16 @@ def main(argv=None):
                 if bool(item.get(RUN_KIND)) != (whole_run and not is_practice):
                     continue
                 if item.get(RUN_KIND):
+                    if item.get("opening_temperature", 1.0) != opening_t:
+                        raise ValueError("Downfall actor and learner opening temperatures differ")
+                    temperatures = item.get("run_temperatures")
+                    if (None if temperatures is None else tuple(temperatures)) != run_temperatures:
+                        raise ValueError("Downfall actor and PPO policy distributions differ")
                     route = item.get("shadowverse_boss_route")
                     if (item["mode"] != MODE_RUN or not item.get("run_seed", "").startswith(RUN_TRAIN_SEED_PREFIX)
                             or not native_run_route(route)):
                         raise ValueError("Invalid native Downfall whole-run trajectory")
+                    run_landmarks.update(item.get("run_landmarks", ()))
                     if not item.get("segment"):
                         if item["start_act"] != 0 or not native_run_result(route, item.get("fought_bosses"), item["win"]):
                             raise ValueError("Invalid Downfall whole-run terminal record")
@@ -1390,6 +1715,19 @@ def main(argv=None):
                 if is_practice and (item["mode"] != MODE_COMBAT or item["encounter"] not in ACT_OF
                                     or ACT_OF[item["encounter"]] != item["act"] or not item["real"]):
                     raise ValueError("Invalid native Downfall trajectory")
+                if practice_enabled:
+                    if is_practice:
+                        fractions = item.get("practice_fractions")
+                        if fractions is None and cfg.downfall_second_fraction:
+                            continue  # A legacy actor cannot emit second-only episodes.
+                        if fractions is not None:
+                            if tuple(fractions) != (cfg.downfall_chain_fraction, cfg.downfall_second_fraction):
+                                continue
+                            actor_fractions[rank] = list(fractions)
+                    for label, counts in item.get("downfall_events", {}).items():
+                        practice_stats[label].update(counts)
+                    label = practice_kind(item["act"], item["chain"], item.get("second")) if is_practice else "whole_run"
+                    practice_stats[label]["received_steps"] += item["len"]
                 item["remote"] = rank >= REMOTE_RANK0       # 远程采集机（bridge.py）的采集进程编号从 REMOTE_RANK0 起
                 if item["mode"] == MODE_RUN:
                     run_items.append(item)
@@ -1419,6 +1757,7 @@ def main(argv=None):
                 k = int(item["fresh"].sum()); stale += item["len"] - k
                 if cfg.macro_cross_segment and item["mode"] == MODE_RUN and item.get("gid"):
                     deferred = macro_defer(item, macro_pending, version, cfg)
+                    gap_macro_rows += item.get("gap_macro_rows", 0)
                     if cfg.run_group > 1 and item.get("grp") and not item.get("segment"):
                         seed, gk = item["grp"][0], int(item["grp"][1])
                         ent = group_pending.setdefault(seed, [time.time(), gk, []]); ent[2].append(deferred)
@@ -1460,7 +1799,8 @@ def main(argv=None):
             cuts = [None if t.get("deferred") else step_cut(t) for t in trajs]
             luck = [0, 0.0, 0.0, 0.0, 0.0]     # 运气校正（config.luck_cv）：[步数, Σ运气, Σ运气², Σδ², Σδ'²]
             advs, rets = zip(*((t["adv"].copy(), t["ret"].copy()) if t.get("deferred") else      # 跨段算好的局外优势（决策记录 255）
-                               gae(t["values"], t["rewards"], cfg.gamma, cfg.lam, c, t.get("boot", 0.0),
+                               gae(t["values"], t["rewards"], cfg.gamma, combat_trace(t["ragged"], cfg.lam, turn_trace),
+                                   c, t.get("boot", 0.0),
                                    t.get("nv") if cfg.luck_cv_apply else None, luck) for t, c in zip(trajs, cuts)))
             if not cfg.luck_cv_apply:      # 只量不用：照样统计运气有多大，优势不改
                 for t in trajs:
@@ -1472,7 +1812,8 @@ def main(argv=None):
                             luck[3] += float((d0 * d0).sum()); luck[4] += float(((d0 - cfg.gamma * lk) ** 2).sum())
             for t, a_, r_ in zip(trajs, advs, rets):
                 if not t.get("deferred"):
-                    gae_macro(t["values"], t["rewards"], t["macro"], cfg.macro_lam, a_, r_, t["forced"], t.get("boot", 0.0))
+                    gae_macro(t["values"], t["rewards"], t["macro"], cfg.macro_lam, a_, r_, t["forced"], t.get("boot", 0.0),
+                              cand_off=t["ragged"].cand_off if cfg.macro_choice_trace else None)
                 r_[t["legacy"]] = t["values"][t["legacy"]]      # 价值目标取原值：这一步的回报是被改选的动作的，不是策略的（只对旧办法的轨迹）
             # 战斗收尾落差按幕去均值（愚者决策记录第 8 条）：只动战斗步，局外步的优势已由 gae_macro 改写
             fight_end = fight_end_center(trajs, advs, rets, cuts, cfg.gamma * cfg.lam) \
@@ -1490,11 +1831,12 @@ def main(argv=None):
             use = np.flatnonzero(fresh)
             if cfg.combat_value_frac < 1:       # 只训局外（决策记录 267）：战斗步只抽一部分训价值头与辅助头
                 use = use[macro[use] | (np.random.random(len(use)) < cfg.combat_value_frac)]
+            if cfg.exact_ppo_step_cap:
+                use = use[:cfg.total_steps - total_steps]
             # 非战斗决策与战斗步的优势尺度不同，分开标准化；策略损失里非战斗决策加权
-            adv_n = np.zeros_like(adv)
-            for grp in (fresh & macro & ~legacy, fresh & ~macro & ~det):
-                if grp.any():
-                    adv_n[grp] = (adv[grp] - adv[grp].mean()) / (adv[grp].std() + 1e-8)
+            separate = whole_run and practice_enabled and cfg.downfall_split_combat_adv
+            adv_n = normalize_policy_advantages(adv, fresh, macro, legacy, det,
+                                                run_rows=data.modes() == MODE_RUN if separate else None)
             w_pi = np.where(legacy, 0.0, np.where(macro, 0.0 if cfg.combat_only_pi else cfg.macro_pi_coef, 0.0 if cfg.macro_only_pi else 1.0)).astype(np.float32)   # 旧办法：强制探索的步不进策略梯度
             if whole_run and cfg.downfall_act3_pi_coef != 1.0:
                 w_pi[(data.mode == MODE_RUN) & (data.header[:, 6] == 2)] *= cfg.downfall_act3_pi_coef
@@ -1543,6 +1885,26 @@ def main(argv=None):
                               np.where(macro, DIAG_SINGLE, np.where(forced, DIAG_COMBAT_F, DIAG_COMBAT))).astype(np.int64)
             per_step = {"ppo_a": actions, "ppo_olp": beh_logp, "ppo_adv": adv_n, "ppo_ret": ret, "ppo_w": w_pi,
                         "ppo_klp": old_logp, "ppo_klw": (~forced).astype(np.float32), "ppo_g": diag_g}
+            if opening_t != 1.0:
+                per_step["ppo_opening"] = opening_rows(data.modes(), data.header[:, 6])
+            audit = ActAudit(device) if whole_run and cfg.downfall_ppo_audit else None
+            if audit:
+                groups = audit_groups(data)
+                per_step.update(audit_group=groups, audit_multi=multi)
+            mentor_scale = mentor_strength(cfg, version) if mentor is not None else (0., 0.)
+            mentor_on = any(mentor_scale)
+            if mentor_on:
+                mentor_acc = torch.zeros(10, device=device)
+                if cfg.downfall_mentor_temperature < 1.:
+                    per_step["mentor_classes"] = mentor_action_classes(data, fresh & multi)
+            advice = guide_weight(cfg.downfall_route_js, cfg.downfall_advice_until, version)
+            guide_on = guide is not None and (cfg.downfall_ema_js > 0 or advice > 0)
+            if guide_on:
+                guide.load_state_dict({k: ema.get(k, v) for k, v in net.state_dict().items()}, strict=True)
+                guide_acc = torch.zeros(8, device=device)
+                if advice:
+                    valid = fresh & macro & multi & ~det & ~forced & (data.modes() == MODE_RUN)
+                    per_step["route_offset"] = route_advice(data, valid, guide_vocab)
             if cfg.model.combat_aux:     # 战斗辅助头的标签（决策记录 261）：旧采集端、跨段的局外轨迹没有，按没有标签算
                 aux_get = lambda t, k, dt: t[k] if t.get(k) is not None and len(t[k]) == t["len"] else np.zeros(t["len"], dt)
                 per_step["aux_m"] = np.concatenate([aux_get(t, "aux_m", bool) for t in trajs]).astype(np.float32) * (~macro)
@@ -1592,16 +1954,22 @@ def main(argv=None):
             acc_n = max(1, int(cfg.grad_accum))
             gd_acc = {"n": 0}
             n_mb_ep = -(-len(use) // cfg.minibatch)    # 每遍的小批数（最后一组可能不满 acc_n 个）
+            update_groups = []
             for _ in range(cfg.epochs):
                 ep = torch.zeros(2, device=device)      # 本遍 KL 之和、小批数
                 k_mb = 0
-                for idx, b in minibatches(data, np.random.permutation(use), cfg.minibatch, device, timing, per_step, packed=net.fast, workers=cfg.collate_workers):
+                epoch_rows = np.random.permutation(use)
+                for idx, b in minibatches(data, epoch_rows, cfg.minibatch, device, timing, per_step, packed=net.fast, workers=cfg.collate_workers):
                     a, olp, A, R, W = b["ppo_a"], b["ppo_olp"], b["ppo_adv"], b["ppo_ret"], b["ppo_w"]
                     klp, keep = b["ppo_klp"], b["ppo_klw"]
                     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
                         logits, v, _phi, ex = fwd(b)
                     logits, v = logits.float(), v.float()
-                    dist = torch.distributions.Categorical(logits=logits, validate_args=False)     # 参数校验会同步
+                    raw_scores = logits
+                    if run_temperatures is not None:
+                        logits = tempered_run_logits(logits, b["mode"] == MODE_RUN, b["macro"], run_temperatures)
+                    tempered = policy_logits(logits, b.get("ppo_opening"), opening_t)
+                    dist = torch.distributions.Categorical(logits=tempered, validate_args=False)     # 参数校验会同步
                     lp = dist.log_prob(a); ratio = torch.exp(lp - olp)
                     l_pi = -(W * torch.min(ratio * A, ratio.clamp(1 - cfg.clip, 1 + cfg.clip) * A)).sum() / W.sum()
                     l_v = F.mse_loss(v, R)
@@ -1660,6 +2028,20 @@ def main(argv=None):
                             (l_ch + 0.5 * l_cp).backward()
                             co_opt.step()
                             co_acc += torch.stack([l_ch.detach(), l_cp.detach(), torch.ones((), device=device), pm_.sum().detach()])
+                    if mentor_on:
+                        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
+                            mentor_scores = mentor.policy_logits(b)
+                            if "mentor_classes" in b:
+                                mentor_scores = sharpen_mentor(mentor_scores, b["mentor_classes"], cfg.downfall_mentor_temperature)
+                        loss_mentor, metrics = mentor_loss(raw_scores, mentor_scores, b["macro"], *mentor_scale)
+                        loss = loss + loss_mentor
+                        mentor_acc += metrics
+                    if guide_on:
+                        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
+                            ema_scores = guide.policy_logits(b)
+                        loss_guide, metrics = guide_objective(raw_scores, ema_scores, b.get("route_offset"), cfg.downfall_ema_js, advice)
+                        loss = loss + loss_guide
+                        guide_acc += metrics
                     if teacher_on:     # 战斗锚定（决策记录 267）：战斗步上 KL(老师 ‖ 当前)，按战斗步平均
                         with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg.learner_bf16 and device.type == "cuda"):
                             t_lg = teacher(b)[0]
@@ -1693,6 +2075,10 @@ def main(argv=None):
                             terms["hl_ce"] = cfg.vf_coef * hl_coef_cur * l_hl
                         if cfg.model.combat_aux:
                             terms["aux_win"] = cfg.aux_coef * l_aw; terms["aux_hp"] = cfg.aux_coef * cfg.aux_hp_w * l_ah
+                        if mentor_on:
+                            terms["mentor"] = loss_mentor
+                        if guide_on:
+                            terms["guide"] = loss_guide
                         if teacher_on:
                             terms["anchor"] = anc_coef * l_anc
                         terms["total"] = loss
@@ -1717,6 +2103,8 @@ def main(argv=None):
                             for q in nonvalue_params:
                                 q.grad = None
                         bad = guarded_step(net, opt, cfg.max_grad_norm, own_clip); skipped += bad
+                        if practice_enabled or audit or cfg.exact_ppo_step_cap:
+                            update_groups.append((epoch_rows[(k_mb-g_size)*cfg.minibatch:k_mb*cfg.minibatch], bad))
                         if fh_opt is not None and not bool(bad):     # 读数头：梯度已在 guarded_step 里单独裁剪；非有限时跳过
                             fh_opt.step()
                         if cfg.weight_decay > 0:    # 解耦权重衰减（决策记录 287）：只训价值时只衰减价值一侧
@@ -1729,6 +2117,10 @@ def main(argv=None):
                     else:
                         bad = torch.zeros((), device=device)
                     with torch.no_grad():
+                        if audit:
+                            audit.minibatch(b, lp - klp, ratio, ent_all, tempered, cfg.clip)
+                            if k_mb % acc_n == 0 or k_mb >= n_mb_ep:
+                                audit.finish_group(bad)
                         r_pi = torch.exp(lp - klp)
                         kl = (((r_pi - 1) - (lp - klp)) * keep).sum() / keep.sum().clamp(min=1)
                         mb = b["macro"].float(); mm = is_map.float()
@@ -1770,6 +2162,29 @@ def main(argv=None):
                     break
             acc = acc.tolist(); nb_macro, nb_map = acc[7], acc[9]
             n_skip = int(skipped.item()); nb -= n_skip
+            if practice_enabled or audit or cfg.exact_ppo_step_cap:
+                applied = use
+                if n_skip:
+                    accepted = torch.stack([bad for _, bad in update_groups]).eq(0).tolist()
+                    kept = [rows for (rows, _), ok in zip(update_groups, accepted) if ok]
+                    applied = np.unique(np.concatenate(kept)) if kept else np.empty(0, dtype=use.dtype)
+                if cfg.exact_ppo_step_cap:
+                    N = len(applied)
+                if audit:
+                    versions = np.concatenate([t["vers"] for t in trajs])
+                    deferred = np.repeat([bool(t.get("deferred")) for t in trajs], [t["len"] for t in trajs])
+                    health["downfall_policy"] = audit.report(applied, macro, forced, versions, version,
+                                                             opening_t, groups, deferred)
+            if practice_enabled:
+                offset = 0
+                for item in trajs:
+                    end = offset + item["len"]
+                    label = (practice_kind(item["act"], item["chain"], item.get("second"))
+                             if item.get(FOCUS_KIND) else "whole_run")
+                    practice_stats[label]["fresh_steps"] += int(item["fresh"].sum())
+                    lo, hi = applied.searchsorted((offset, end))
+                    practice_stats[label]["ppo_steps"] += int(hi - lo)
+                    offset = end
             if n_skip:
                 # 留档这一批学习数据，离线查非有限值从哪来；最多留 5 份（每份约 200 MB）
                 nan_dir = run_dir / "nan_batches"; nan_dir.mkdir(exist_ok=True)
@@ -1807,6 +2222,11 @@ def main(argv=None):
             stats["nan_skipped"] = n_skip
             if det_used:
                 stats["det_steps"] = det_used       # search_collect：这一版里照部署方式出手的步数（不进策略梯度）
+            if guide_on:
+                js, n_multi, n_hit, n_adj, js_adj, hit_adj, penalized, batches = guide_acc.tolist()
+                guide_metrics = dict(js4=js / max(n_multi, 1), agreement=n_hit / max(n_multi, 1),
+                    advised=int(n_adj), advised_js4=js_adj / max(n_adj, 1), advised_agreement=hit_adj / max(n_adj, 1),
+                    weighted_loss=penalized / max(batches, 1), anchor=cfg.downfall_ema_js, advice=advice)
             if teacher_on:
                 a3 = acc3.tolist()
                 stats |= {"anchor_kl": a3[0] / max(a3[2], 1), "anchor_agree": a3[1] / max(a3[2], 1), "anchor_coef": anc_coef}
@@ -1951,7 +2371,9 @@ def main(argv=None):
             if practice_enabled:
                 for t in boss:
                     key = t["encounter"]
-                    if t["chain"]:
+                    if t.get("second") and not t["chain"]:
+                        key += "/second"
+                    elif t["chain"]:
                         key += "/chain"
                     c = downfall_counts.setdefault(key, [0, 0, 0, 0])
                     c[0] += int(t["win"]); c[1] += 1; c[2] += int(t["stuck"]); c[3] += int(t["chain_reached"])
@@ -1964,8 +2386,9 @@ def main(argv=None):
             if compiled_forward is not None:
                 backend = "inductor" if compiled_forward.graph_calls else "pending"
             rec = {"ppo_forward_backend": backend, "time": round(now, 1), "version": version, "total_steps": total_steps, "sps": round(sps), "episodes": len(ended), "dropped": dropped, "stale_steps": stale, "long_kept": long_kept,
-                   **({FOCUS_KIND: downfall_counts} if practice_enabled else {}),
-                   **({RUN_KIND: {"episodes": len(whole_run_rows), "wins": sum(row["win"] for row in whole_run_rows),
+                   **({FOCUS_KIND: downfall_counts, "downfall_practice_counts": dict(practice_stats),
+                       "downfall_actor_fractions": actor_fractions} if practice_enabled else {}),
+                   **({RUN_KIND: {"landmarks": dict(run_landmarks), "episodes": len(whole_run_rows), "wins": sum(row["win"] for row in whole_run_rows),
                                    "stuck": sum(row["stuck"] for row in whole_run_rows)}} if whole_run else {}),
                    **({"macro_deferred": n_deferred, "macro_pending": len(macro_pending),
                        "macro_terminal_intake": deferred_macro_intake(trajs, use)} if cfg.macro_cross_segment else {}),
@@ -2048,6 +2471,14 @@ def main(argv=None):
                    "stuck": int(sum(t["stuck"] for t in ended)), "progress": round(progress, 3),
                    "lag": round(float(np.mean([version - 1 - t["vers"][-1] for t in ended])), 2),
                    "t_collect": round(t_collect, 2), "t_learn": round(t_learn, 2), "t_prep": round(t_prep, 2), "t_ppo": round(t_ppo, 2), "t_mb_wait": round(timing.get("wait", 0.0), 2), "epochs": epochs_done, **{k: round(v, 4) for k, v in stats.items()}}
+            if guide_on:
+                rec["downfall_guide"] = guide_metrics
+            if mentor_on:
+                rec["downfall_mentor"] = mentor_summary(mentor_acc, mentor_scale, cfg.downfall_mentor_sha256)
+                if cfg.downfall_mentor_temperature < 1.:
+                    rec["downfall_mentor"]["temperature"] = cfg.downfall_mentor_temperature
+            if cfg.bridge_lossy_trajectories:
+                rec["remote_gap_macro_rows"] = gap_macro_rows
             if cuda_budget:
                 memory = torch.cuda.memory_stats(device.index)
                 rec["learner_allocator"] = {

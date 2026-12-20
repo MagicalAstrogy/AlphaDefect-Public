@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import socket
 import struct
 import tempfile
@@ -69,10 +70,32 @@ def trajectory_revision(cfg=None) -> str:
         native = hashlib.sha256(b"sts2-downfall-fixed-hands-v1\0" + native).digest()
     if cfg is not None and cfg.relic_coef != 0.05:
         native = hashlib.sha256(b"sts2-relic-reward-v1\0" + native + struct.pack("!d", cfg.relic_coef)).digest()
+    if cfg is not None:
+        start = getattr(cfg, "milestone_from", None)
+        if start is not None:
+            native = hashlib.sha256(b"sts2-downfall-milestones-v1\0" + native
+                                    + struct.pack("!2q", start, cfg.milestone_ramp)).digest()
+        opening_t = getattr(cfg, "downfall_opening_temperature", 1.0)
+        if opening_t != 1.0:
+            native = hashlib.sha256(b"sts2-downfall-opening-policy-v1\0" + native + struct.pack("!d", opening_t)).digest()
+        if getattr(cfg, "downfall_tempered_mix", 0.):
+            params = (cfg.downfall_tempered_mix, cfg.downfall_macro_temperature, cfg.downfall_combat_temperature)
+            native = hashlib.sha256(b"sts2-downfall-tempered-policy-v1\0" + native + struct.pack("!3d", *params)).digest()
+        mix = getattr(cfg, "downfall_failure_mix", 0.)
+        if mix:
+            native = hashlib.sha256(b"sts2-downfall-loss-sampling-v1\0" + native + struct.pack("!d", mix)).digest()
+        rematch = getattr(cfg, "downfall_rematch_fraction", 0.)
+        if rematch:
+            native = hashlib.sha256(b"sts2-downfall-rematches-v1\0" + native + struct.pack("!d", rematch)).digest()
+        fractions = (cfg.downfall_chain_fraction, cfg.downfall_second_fraction)
+        if fractions != (0.10, 0.0):
+            native = hashlib.sha256(b"sts2-downfall-practice-v1\0" + native + struct.pack("!2d", *fractions)).digest()
     if cfg is None or not (cfg.deck_size_limit or cfg.boss_end_hp_penalty):
         return native.hex()
     factors = [cfg.run_hp_shaping, cfg.deck_size_limit, cfg.deck_over_coef, cfg.boss_end_hp_penalty, cfg.act3_boss_reward]
-    return hashlib.sha256(b"sts2-run-rewards-v1\0" + native + struct.pack("!5d", *factors)).hexdigest()
+    # Collectors must agree on whether the first boss of the Act 3 pair charges HP.
+    rules = b"sts2-run-rewards-v2\0" if cfg.boss_end_hp_penalty else b"sts2-run-rewards-v1\0"
+    return hashlib.sha256(rules + native + struct.pack("!5d", *factors)).hexdigest()
 
 
 # ---------------------------------------------------------------- 编码
@@ -170,7 +193,9 @@ class BridgeServer:
     """学习进程里的桥：收远程轨迹放进 put(item)（阻塞即反压），向远程发最新权重文件。stats() 给日志用。"""
 
     def __init__(self, bind: str, port: int, token: bytes, put, weights_path: Path, archetype_path: Path | None = None,
-                 *, native_revision: str | None = None):
+                 *, native_revision: str | None = None, drop_full: bool = False):
+        self.drop_full = drop_full
+        self.full_trajs = self.full_steps = 0
         self.token, self.put, self.weights_path = token, put, Path(weights_path)
         self.archetype_path = archetype_path
         self.revision_hello = encode(["native_revision", native_revision]) if native_revision is not None else None
@@ -190,6 +215,9 @@ class BridgeServer:
         with self.lock:
             out = {"remote_trajs": self.n_traj, "remote_steps": self.n_steps, "remote_mb": round(self.n_bytes / 2**20, 1),
                    "remote_bad": self.n_bad, "remote_conns": self.conns, "remote_idle_s": round(time.time() - self.last_seen, 1) if self.last_seen else None}
+            if self.drop_full:
+                out.update(remote_full_dropped_trajs=self.full_trajs, remote_full_dropped_steps=self.full_steps)
+                self.full_trajs = self.full_steps = 0
             self.n_traj = self.n_steps = self.n_bytes = 0
         return out
 
@@ -239,7 +267,16 @@ class BridgeServer:
                         return
                     with self.lock:
                         self.n_traj += 1; self.n_steps += int(item[2].get("len", 0)); self.n_bytes += nb; self.last_seen = time.time()
-                    self.put(("traj", int(item[1]), item[2]))
+                    if self.drop_full:
+                        item[2]["lossy_transport"] = True
+                    try:
+                        self.put(("traj", int(item[1]), item[2]))
+                    except queue.Full:
+                        if not self.drop_full:
+                            raise
+                        with self.lock:
+                            self.full_trajs += 1
+                            self.full_steps += item[2]["len"]
             elif role == b"C" and self.archetype_path is not None:
                 # The evaluator can rotate between two weight publications.
                 while _recv_exact(c, 1) == b"?":

@@ -50,12 +50,45 @@ class TrainConfig:
     downfall_combat_bank: str = ""
     downfall_assessment_bank: str = ""
     downfall_chain_fraction: float = 0.10
+    downfall_second_fraction: float = 0.0  # 练习开局总数中的占比，从第三幕普通单打配额中划拨
     downfall_full_run: bool = False
+    # 训练动作对通关率的局部影响。每个采集进程按完整对局分块，只写汇总，不干预采样或评测。
+    downfall_response_block: int = 0
+    # EMA 约束和可见路线辅助损失只在学习端生效。0 关闭，各参数独立。
+    downfall_ema_js: float = 0.0
+    downfall_route_js: float = 0.0
+    downfall_advice_until: int = 0
+    # 独立的冻结策略只提供公开动作的训练目标。系数默认为 0，结束版本为 0 时不衰减。
+    downfall_mentor: str = ""
+    downfall_mentor_sha256: str = ""
+    downfall_mentor_temperature: float = 1.0  # 只针对参考策略的等价动作组，保持组内相对概率
+    downfall_mentor_combat: float = 0.
+    downfall_mentor_macro: float = 0.
+    downfall_mentor_until: int = 0
+    downfall_mentor_fade: int = 300
+    # 整局训练时混合两种策略分布。0 保留原策略。首领练习和冻结评测不使用该混合。
+    downfall_tempered_mix: float = 0.0
+    downfall_macro_temperature: float = 1.0
+    downfall_combat_temperature: float = 1.0
+    downfall_turn_trace: list = field(default_factory=list)  # 战斗 GAE 两个衰减系数，依次为回合内、回合切换
+    downfall_rematch_fraction: float = 0.0  # 专项名额里用近期训练败局的入场快照重新发牌的概率
+    downfall_failure_mix: float = 0.0  # 只调整专项练习的遭遇权重，整局的 Boss 仍由游戏抽取
+    downfall_opening_temperature: float = 1.0
+    downfall_ppo_audit: bool = False
+    exact_ppo_step_cap: bool = False  # Trim the final intake to total_steps, counting accepted rows.
     fixed_boss_hands: bool = True  # Training actors only. Official assessments use the Workshop deal.
     downfall_run_assessment_bank: str = ""
     # 规模（租用机上按 calibrate.py 的结果设置）
     actors: int = 2                 # 采集进程数
     envs_per_actor: int = 6         # 每个采集进程管理的引擎进程数
+    cuda_collector_actors: int = 10  # 独立 CUDA 采样机的默认进程数
+    cuda_collector_envs: int = 20    # 独立 CUDA 采样机每个进程的环境数
+    learner_cuda_mps: bool = False
+    collector_cuda_mps: bool = False
+    cuda_collector_clr_processor_count: int = -1  # -1 沿用环境，0 让 CLR 按可见 CPU 数运行
+    cuda_collector_transport: str = "direct"  # The paired environment recovery reads this setting.
+    cuda_collector_ssh_pipeline: bool = False
+    cuda_collector_ssh_packet_mib: int = 1
     actor_device: str = "cpu"       # 采集进程的推理设备：cpu 或 cuda
     local_cpu_actors: int = 0       # 本机末尾多少个采集进程使用 CPU 推理
     cuda_actor_mode: str = "indexed"  # Forestcraft CUDA sampler: eager, indexed, graph (encoder), or full_graph
@@ -154,6 +187,9 @@ class TrainConfig:
     # 双机协同时本机采集队列只留这么多条（决策记录 197：本机轨迹先过这一级、再过取数缓冲，远程的只过后一级；
     # 实测本机送出时只落后 0–2 版，过旧都出在排队上）。None 为按 queue_steps 算
     local_queue_items: int | None = None
+    bridge_intake_queue_items: int = 0  # 远端与本地共用的 learner 收件缓冲容量，0 沿用原配置
+    bridge_lossy_trajectories: bool = False
+    cuda_collector_ssh_lanes: int = 0
     queue_item_steps: int = 50      # 队列按条数限容，这是换算用的每条轨迹平均步数（实测每局约 50 步；原来按 16 算，队列实际能囤约 4.7 批，4090 机上 44% 的步数排到过旧被丢）
     prefetch_steps: float = 0.0     # 学习进程后台预取的轨迹量（以 batch_steps 的倍数计），取轨迹与学习重叠；0 为关闭（主线程直接从队列取）。
                                     # 4090 机实测：取数时间 1.26→0.95 秒，但学习线程争 GIL，学习 2.67→3.05 秒，总体略慢，所以默认关
@@ -412,6 +448,7 @@ class TrainConfig:
     # 非战斗决策（整局里战斗之外的选路线、抓牌、事件、商店、休息处）：优势只沿这些决策的序列计算，
     # 中间的战斗步的奖励并入下一段。原来与战斗步一起按 λ=0.95 逐步衰减，一场战斗几十步，抓牌几乎只看得到下一场战斗。
     macro_lam: float = 0.95         # 非战斗决策序列上的 λ（约 20 个决策 ≈ 5 层）
+    macro_choice_trace: bool = False  # 单选界面不消耗局外 GAE 的衰减步数
     # 局外决策的优势跨段计算（2026-11-03，决策记录 255；用户：“局外决策的优势跨段计算，不在段边界截断”）：整局分段提交（run_segment_steps）时，
     # 原来每段末尾用下一段第一个决策的价值自举，局外决策链每约 4 层就被截断一次。开了以后学习端先把每段的局外决策存起来（按采集端的局编号 gid），
     # 等这一局最后一段到了再沿整条局外决策链算 λ 优势，放进当批训练；战斗步照旧按段及时训练。局外步因此要等整局打完才入训（一局约 7 版），
@@ -566,6 +603,7 @@ class TrainConfig:
     # 局外决策有了自己的策略头和价值头，不再需要靠加权抢梯度；加权放大了噪声大的局外优势，是跑偏的嫌疑之一
     macro_pi_coef: float = 1.0
     downfall_act3_pi_coef: float = 1.0  # 整局 Downfall 第三幕的 PPO 策略损失权重
+    downfall_split_combat_adv: bool = False  # 整局战斗和独立 Boss 练习使用不同的奖励尺度
     # 牌组打分：网络的一个输出头，从局面视图（牌组、遗物、药水、血量）预测打这一幕 Boss 的成绩，
     # 标签来自真实快照的 Boss 练习：打赢为 1，打输为 phi_dmg_weight × 打掉的 Boss 血量比例。
     # 整局里同一幕内相邻两个非战斗决策之间打分的变化 × deck_shaping 记为奖励，记在前一个决策上（抓了好牌、删了坏牌、休息回血都直接得分）
@@ -626,7 +664,9 @@ class TrainConfig:
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue
-            if f.name in ("shadowverse_boss_curriculum", "fixed_boss_hands"):
+            if f.name in ("shadowverse_boss_curriculum", "fixed_boss_hands", "downfall_split_combat_adv", "macro_choice_trace",
+                          "learner_cuda_mps",
+                          "collector_cuda_mps", "cuda_collector_ssh_pipeline"):
                 p.add_argument("--" + f.name.replace("_", "-"), action=argparse.BooleanOptionalAction, default=None)
                 continue
             p.add_argument("--" + f.name.replace("_", "-"), type=_arg_type(getattr(cfg, f.name)), default=None)

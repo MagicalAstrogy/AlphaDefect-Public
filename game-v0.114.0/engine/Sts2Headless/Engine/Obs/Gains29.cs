@@ -105,6 +105,20 @@ public sealed partial class Observation
                 case shadowversebydmod.Scripts.Cards.CardCraft.Elfin.Oberon oberon when V30 && oberon.IsAccelerated():
                     gen += plays;
                     break;
+                case shadowversebydmod.Scripts.Cards.CardCraft.Elfin.BabyCarbuncle carb when V30:
+                    en += carb.DynamicVars.Energy.IntValue * plays;
+                    if (carb.IsSuperEvolved) gen += Math.Min(R, carb.DynamicVars.Cards.IntValue * plays);
+                    break;
+                case shadowversebydmod.Scripts.Cards.CardCraft.Elfin.FairyTamer or shadowversebydmod.Scripts.Cards.CardCraft.Elfin.FairyConvocation when V30:
+                    gen += c.DynamicVars.Cards.IntValue * plays;
+                    break;
+                case shadowversebydmod.Scripts.Cards.CardCraft.Elfin.NaturesGuidance when V30 && plays == 1:
+                    if (discards.Any(shadowversebydmod.Scripts.Utils.DiscardAttackOrPowerReturnHelper.IsCandidate))
+                    {
+                        gen++;
+                        draw += Math.Min(c.DynamicVars.Cards.IntValue, D + R - 1);
+                    }
+                    break;
                 // ---- 格式 26 已有的（照 CardGains，分成抽牌、进手） ----
                 case DoubleEnergy:
                 {

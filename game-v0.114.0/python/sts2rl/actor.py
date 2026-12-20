@@ -21,7 +21,7 @@ import os
 import queue
 import time
 import traceback
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -37,7 +37,7 @@ from .catalog import Catalog
 from .config import deck_size_ref
 from .curriculum import CombatCurriculum, CurriculumConfig, SnapshotPools
 from .downfall import (ACT_OF, FOCUS_KIND, RUN_KIND, RUN_TRAIN_SEED_PREFIX, TRAINING_BANK, DownfallPractice,
-                       data_path, file_sha256, native_boss_matches, native_run_route, whole_run_request)
+                       data_path, file_sha256, native_boss_matches, native_run_route, practice_kind, whole_run_request)
 from .features import Ragged, collate_ragged, deck_view
 from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, held_potion_ids, load_state, use_tf32
 from .replay import describe
@@ -47,13 +47,259 @@ from .solver_pool import SolverPool
 from . import winprob_online
 from .value_probe import ActorProbe, reward_event
 
-MODE_COMBAT, MODE_RUN = 0, 1
+from .opening_policy import MODE_COMBAT, MODE_RUN, opening_rows, policy_logits, validated_temperature
 
 
 class _SentObservation(NamedTuple):
     """已提交的整局观测只需保留卡住日志的决策类型和通关余血奖励用的血量。"""
     decision: DecisionKind
     hp: int
+
+
+class RunPolicyScore:
+    """Local response of full-run wins to a logit shift on legal actions.
+
+    For p_beta(a | x) proportional to p(a | x) exp(beta f(a, x)),
+    the score at beta=0 is f(chosen) - E_p[f]. Aggregate at game level,
+    not action level. This code never modifies the distribution or actions.
+    """
+
+    def __init__(self):
+        self.rows = {}
+        self.valid = True
+
+    def indicator(self, key: str, chosen: bool, mass: float) -> None:
+        if 1e-8 < mass < 1 - 1e-8:
+            self._add(key, int(chosen) - mass, mass * (1 - mass))
+
+    def _add(self, key: str, error: float, variance: float) -> None:
+        r = self.rows.setdefault(key, [0., 0., 0])
+        r[0] += float(error)
+        r[1] += float(variance)
+        r[2] += 1
+
+    def measure(self, key, p, a, f):
+        if len(f) <= 1 or max(f) - min(f) < 1e-8:
+            return
+        mean = sum(q * x for q, x in zip(p, f))
+        var = sum(q * (x - mean) ** 2 for q, x in zip(p, f))
+        if var > 1e-8:
+            self._add(key, f[a] - mean, var)
+
+    def actions(self, o, a, probabilities, vocab, room=None):
+        if o.num_actions <= 1 or not self.valid:
+            return
+        A, D, T = ActionKind, DecisionKind, TokenKind
+        d, ci = o.decision, o.cand_ints
+        if d not in (D.MAP, D.SHOP, D.REST_SITE, D.REWARDS, D.CARD_REWARD, D.EVENT, D.COMBAT):
+            return
+        p = probabilities.tolist()
+        ids = ci[:, 0].tolist()
+        if not 0 <= a < len(p) or len(ids) != len(p) or not (0.99999 < sum(p) < 1.00001) or p[a] <= 0:
+            self.valid = False
+            return
+        stage = str(o.act + 1)
+        if d == D.COMBAT:
+            groups = {}
+            for option, prob in zip(ids, p):
+                groups[option] = groups.get(option, 0.) + prob
+            if len(groups) > 1:
+                area = 'boss' + ('4' if o.act == 2 and o.header[24] else stage) if room == 'Boss' else 'other'
+                for kind, mass in groups.items():
+                    if kind != A.DISCARD_POTION and 1e-8 < mass < 1 - 1e-8:
+                        self.indicator('combat/' + area + '/' + str(kind), ids[a] == kind, mass)
+            return
+        def categories(prefix, names):
+            mass = {}
+            for name, prob in zip(names, p):
+                if name:
+                    mass[name] = mass.get(name, 0.) + prob
+            for name, total in mass.items():
+                self.indicator(prefix + '/' + name, names[a] == name, total)
+
+        if d == D.MAP:
+            indices = ci[:, 2]
+            if min(indices) < 0 or max(indices) >= len(o.tok_ints):
+                return
+            if not (o.tok_ints[indices, 0] == T.ROUTE_SUMMARY).all():
+                return
+            info = o.tok_feats[indices]
+            prefix = 'map/' + stage + '/'
+            for j, feature in ((2, 'monsters'), (3, 'elites'), (4, 'unknown'), (5, 'shops'), (6, 'fires'),
+                               (10, 'camp_elite'), (18, 'elites_to_rest'), (19, 'fights_to_rest')):
+                self.measure(prefix + feature, p, a, info[:, j].tolist())
+            hp = o.hp / max(1, o.max_hp)
+            prior = [2.55 * row[3] - 4 * max(0., row[18] + 0.3 * row[19] - 3.8 * hp) for row in info.tolist()]
+            self.measure('route_prior', p, a, prior)
+            categories('room/' + stage, [vocab[j].removeprefix('MAPNODE:') if 0 < j < len(vocab) else ''
+                       for j in o.tok_ints[indices, 1].tolist()])
+        elif d == D.EVENT:
+            names = []
+            for i, src in enumerate(ci[:, 1]):
+                vid = int(o.tok_ints[src, 4]) if ids[i] == A.EVENT_OPTION and 0 <= src < len(o.tok_ints) else 0
+                names.append(vocab[vid].removeprefix('RELIC.') if 0 < vid < len(vocab) and vocab[vid].startswith('RELIC.') else '')
+            if sum(bool(x) for x in names) >= 2:
+                categories('ancient', names)
+        elif d == D.REST_SITE:
+            band = 'low' if o.hp < .6 * o.max_hp else 'mid' if o.hp < .85 * o.max_hp else 'high'
+            categories('rest/' + band, [cand_name(o, i, vocab).removeprefix('REST:') if k == A.REST_OPTION else ''
+                                         for i, k in enumerate(ids)])
+        elif d == D.REWARDS:
+            labels = [cand_name(o, i, vocab) if k == A.TAKE_REWARD else 'leave' if k == A.LEAVE else '' for i, k in enumerate(ids)]
+            categories('rewards/' + stage, [n if n in ('REWARD:CardReward', 'leave') else 'potion' if n.startswith('POTION.') else '' for n in labels])
+        elif d in (D.SHOP, D.CARD_REWARD):
+            names = [cand_name(o, i, vocab) for i in range(len(ids))]
+            if d == D.SHOP:
+                labels = [n.split('.')[0] if k == A.BUY else 'leave' if k == A.LEAVE else '' for k, n in zip(ids, names)]
+                categories('shop/' + stage, labels)
+                self.measure('route_prior', p, a, [2. if name == 'RELIC' else 0. for name in labels])
+            else:
+                self.indicator('reward_skip/' + stage, names[a] == 'ALT:SKIP',
+                               sum(pi for pi, n in zip(p, names) if n == 'ALT:SKIP'))
+            cards = [n.removeprefix('CARD.SHADOWVERSEBYDMOD_CARD_') if k in (A.BUY, A.PICK_CARD_REWARD)
+                     and n.startswith('CARD.SHADOWVERSEBYDMOD_CARD_') else '' for k, n in zip(ids, names)]
+            if any(cards):
+                categories('card', cards)
+                cats = {}
+                for i, n in enumerate(cards):
+                    j = ci[i, 1]
+                    if n and 0 <= j < len(o.tok_ints) and o.tok_ints[j, 0] == T.CARD:
+                        cats[i] = o.tok_feats[j]
+                for j, k in ((0, 'cost'), (3, 'upgrade'), (5, 'has_attack'), (6, 'has_block'), (11, 'exhaust'), (15, 'innate')):
+                    if j == 0:
+                        f = [float(min(4, max(0, cats[i][j]))) if i in cats else 0. for i in range(len(ids))]
+                    else:
+                        f = [float(i in cats and cats[i][j] > 0) for i in range(len(ids))]
+                    self.measure('draft/' + stage + '/' + k, p, a, f)
+
+    def record(self, result, won):
+        if not self.valid:
+            result["skipped"] += 1
+            return
+        result["runs"] += 1
+        result["wins"] += int(won)
+        for key, (score, variance, count) in self.rows.items():
+            values = result["data"].setdefault(key, [0, 0, 0., 0., 0., 0., 0.])
+            values[0] += 1
+            values[1] += count
+            values[2] += score
+            values[3] += score ** 2
+            values[4] += variance
+            values[5] += (int(won) - .5) * score
+            values[6] += (int(won) - .5) * (score ** 2 - variance)
+
+
+class RunPolicyReporter:
+    """Append small, anonymous blocks of game-level sufficient statistics."""
+
+    def __init__(self, folder, rank, size):
+        self.size = size
+        self.rank = rank
+        self.path = Path(folder) / ("policy-response-rank-" + str(rank) + ".jsonl")
+        self.block = None
+
+    def finish(self, score, version, won):
+        if self.block is None:
+            self.block = dict(runs=0, wins=0, skipped=0, first=version, last=version, rank=self.rank, data={})
+        self.block['first'] = min(version, self.block['first'])
+        self.block['last'] = max(version, self.block['last'])
+        score.record(self.block, won)
+        if self.block["runs"] + self.block["skipped"] >= self.size:
+            with self.path.open('a') as report:
+                report.write(json.dumps(self.block, allow_nan=False, separators=(',', ':')) + '\n')
+            self.block = None
+
+
+class DownfallRematches:
+    """Retry recent losses with fresh deals, inside the existing practice quotas only.
+
+    Each actor owns a small, in-memory set per exercise. Only actual completed
+    tower failures can populate it. A fresh seed is provided on every retry.
+    No practiced game can recursively put itself back into the sampler.
+    """
+    def __init__(self, fraction, seed, capacity=64, uses=3):
+        if not 0 <= fraction <= 1 or capacity < 1 or uses < 1:
+            raise ValueError("Invalid Downfall rematch settings")
+        self.fraction = fraction
+        self.capacity = capacity
+        self.uses = uses
+        self.groups = defaultdict(list)
+        self.rng = np.random.default_rng(seed)
+
+    @staticmethod
+    def remember(t, entry):
+        """Called only for a current, direct map-to-combat transition."""
+        slot = len(t.fought_bosses) - 1
+        if (t.mode != MODE_RUN or not (t.req or {}).get(RUN_KIND)
+                or not 0 <= slot <= 3 or entry.get("room") != "Boss"
+                or not entry.get("snap") or entry.get("encounter") != t.fought_bosses[slot]
+                or entry.get("act") != min(2, slot) or bool(entry.get("second")) != (slot == 3)):
+            return
+        if slot == 3 and entry.get("prev") != t.fought_bosses[2]:
+            return
+        if t.rematch_snapshots is None:
+            t.rematch_snapshots = {}
+        t.rematch_snapshots[slot] = entry["snap"]
+
+    def record(self, t, final):
+        from .downfall import native_run_result, FORESTCRAFT_ID
+        req = t.req or {}
+        seed = req.get("seed")
+        if (not self.fraction or t.mode != MODE_RUN or not req.get(RUN_KIND)
+                or t.spec.get("start_act") or not t.rematch_snapshots
+                or final.stuck or final.victory or not getattr(final, "done", False)
+                or not isinstance(seed, str) or not seed.startswith(RUN_TRAIN_SEED_PREFIX)
+                or req.get("character") != FORESTCRAFT_ID or req.get("ascension") != 10
+                or not req.get("shadowverse_bosses") or req.get("mode") != "run"
+                or req.get("fixed_boss_hands") or req.get("bonus_hp")
+                or tuple(req.get("archetypes") or ()) != tuple(FORESTCRAFT_INITIAL_4)
+                or not native_run_result(t.boss_route, t.fought_bosses, False)):
+            return ()
+        last = len(t.fought_bosses) - 1
+        results = dict(t.bosses)
+        for i, enemy in enumerate(t.fought_bosses):
+            if results.get(f"{min(2, i)}:{enemy}") is not (i < last):
+                return ()
+        added = []
+        def store(kind, slot):
+            snap = t.rematch_snapshots.get(slot)
+            if not snap:
+                return
+            pool = self.groups[kind]
+            if len(pool) >= self.capacity:
+                pool.pop(0)
+            # Snapshots are immutable serializations. No views or trajectories
+            # are retained and no tower seed is copied into a retry.
+            pool.append(dict(snap=snap, act=min(2, slot), enemy=t.fought_bosses[slot],
+                             prev=t.fought_bosses[2] if slot == 3 else None,
+                             following=t.boss_route[2][1] if kind == "chain" else None,
+                             used=0))
+            added.append(kind)
+        if last >= 0:
+            store(practice_kind(min(2, last), False, last == 3), last)
+        if last >= 2:
+            store("chain", 2)
+        return tuple(added)
+
+    def sample(self, request, version):
+        """Replace only the sampled exercise with the same act and same type."""
+        from .downfall import combat_spec
+        key = practice_kind(request["act"], request.get("next_encounter"), request.get("second"))
+        pool = self.groups.get(key)
+        if (not self.fraction or not pool or request.get("second_fallback")
+                or self.rng.random() >= self.fraction):
+            return request, 0
+        j = int(self.rng.integers(len(pool)))
+        entry = pool[j]
+        fresh_seed = f"{request['seed']}-R{version}"
+        spec = combat_spec(dict(act=entry["act"], player_snapshot=entry["snap"]),
+                           entry["enemy"], fresh_seed, entry["following"])
+        if entry["prev"]:
+            spec.update(second=True, prev_encounter=entry["prev"])
+        entry["used"] += 1
+        if entry["used"] >= self.uses:
+            pool.pop(j)
+        return spec, entry["used"]
 
 
 class Trajectory:
@@ -64,13 +310,18 @@ class Trajectory:
                  "wp_last", "wp_shaped", "wp_rows", "wp_deck", "wp_up", "wp_key",
                  "pg_last", "pg_shaped", "bv_last", "bv_shaped", "pq_v", "pq_entry", "tape", "cx_key", "probe", "gid", "sig", "ms_full",
                  "co_real", "cb_first", "co_pred", "seg_fill", "det", "srch_ctx", "srch_b3", "fight0", "nv", "archetypes",
-                 "boss_route", "fought_bosses")
+                 "boss_route", "fought_bosses", "landmarks", "practice_kind", "practice_fractions", "policy_score", "rematch_snapshots", "rematch_attempt")
 
     def __init__(self, mode: int, version: int, spec: dict):
         self.mode, self.version, self.spec = mode, version, spec
         self.archetypes = None  # 本局绑定的 4 体系列表（供 SnapshotPools 与开幕快照原样携带）
         self.boss_route = None
         self.fought_bosses = []
+        self.landmarks = {}
+        self.practice_kind = self.practice_fractions = None
+        self.policy_score = None
+        self.rematch_snapshots = None
+        self.rematch_attempt = 0
         self.req = None     # 这一局的 reset 请求（卡住时记进 stuck.jsonl，照着重放可复现）
         self.cb_log = None  # 整局：当前战斗抽中要记房间结果时，开打时的那一半记录（room_log.py）
         self.obs, self.actions, self.logp, self.values, self.rewards = [], [], [], [], []
@@ -203,6 +454,15 @@ EXPLORE_KINDS = {DecisionKind.CARD_REWARD: "card_reward", DecisionKind.SHOP: "sh
                  DecisionKind.EVENT: "event", DecisionKind.CARD_SELECT: "card_select", DecisionKind.MAP: "map"}
 
 
+def sample_training_actions(logits, single_pass):
+    if single_pass:
+        log_probs = logits.float().log_softmax(-1)
+        noise = torch.empty_like(log_probs).exponential_()
+        return (log_probs.exp() / noise).argmax(-1), log_probs
+    dist = torch.distributions.Categorical(logits=logits)
+    return dist.sample(), dist.logits
+
+
 def explore_spec(o, vocab: list[str], probs: dict, temper: dict | None = None) -> tuple | None:
     """这个界面的强制探索规则：(类别, 改选概率, 古神三选一时带遗物的选项掩码否则 None, 温度改选参数 (T, ε) 否则 None)；不会改选时返回 None。
     古神三选一（ancient_offer）只在带遗物的其他选项里选；其余类别在除抽中动作以外的全部合法选项里选。
@@ -262,13 +522,13 @@ def explore_logmu(pi: np.ndarray, b: int, spec) -> float:
             if b in pool:
                 mu += pi[a] * p * swap_dist(pi, pool, tp)[pool.index(b)]
     elif rel is None:
-        mu = (1 - p) * pi[b] + p * (1 - pi[b]) / (n - 1)
+        mu = (1 - p) * pi[b] + p * (pi[:b].sum() + pi[b + 1:].sum()) / (n - 1)
     else:
         size = rel.sum() - rel.astype(np.int64)         # 抽中 a 时可换的选项数
         share = np.where(size > 0, pi / np.maximum(size, 1), 0.0)
         stay = np.where(size > 0, 1 - p, 1.0)            # 没得换的（理论上不会有）原样保留
-        mu = stay[b] * pi[b] + (p * (share.sum() - share[b]) if rel[b] else 0.0)
-    return float(np.log(max(mu, 1e-12)))
+        mu = stay[b] * pi[b] + (p * (share[:b].sum() + share[b + 1:].sum()) if rel[b] else 0.0)
+    return float(np.log(mu)) if mu > 0 else -np.inf
 
 
 def combat_explore_spec(o, t: "Trajectory", vocab: list[str], table: dict, room: str | None, gate: dict) -> tuple | None:
@@ -335,11 +595,12 @@ def combat_explore_logmu(pi: np.ndarray, b: int, spec) -> float:
     """战斗定向探索下动作 b 的行为概率 μ 的对数。π(P) 为名单牌候选的策略概率之和，q、q_any 见 combat_explore_q：
     b 在 P 里时 μ(b) = π(b) + (1 − π(P))·q_b，否则 μ(b) = π(b)·(1 − q_any)。"""
     _, ks, ps = spec
-    q, q_any = combat_explore_q(ps)
-    pp = float(pi[ks].sum())
+    q, _ = combat_explore_q(ps)
+    outside = np.ones(len(pi), dtype=bool)
+    outside[ks] = False
     hit = np.flatnonzero(ks == b)
-    mu = pi[b] + (1 - pp) * q[hit[0]] if len(hit) else pi[b] * (1 - q_any)
-    return float(np.log(max(mu, 1e-12)))
+    mu = pi[b] + pi[outside].sum() * q[hit[0]] if len(hit) else pi[b] * np.prod(1 - ps)
+    return float(np.log(mu)) if mu > 0 else -np.inf
 
 
 def offer_counts(offers: dict) -> dict[str, list[int]]:
@@ -377,6 +638,51 @@ def frame_sig(o) -> int:
     for a in (o.tok_ints, o.tok_feats, o.cand_ints):
         h.update(np.ascontiguousarray(a).tobytes())
     return int.from_bytes(h.digest(), "little", signed=True) or 1
+
+
+def downfall_temperatures(cfg):
+    """Parameters of the whole-run training policy. Practice and assessment retain their original laws."""
+    mix = float(getattr(cfg, "downfall_tempered_mix", 0.0))
+    if not 0.0 <= mix <= 1.0:
+        raise ValueError("downfall_tempered_mix must be in [0, 1]")
+    if mix == 0:
+        return None
+    macro = float(cfg.downfall_macro_temperature)
+    combat = float(cfg.downfall_combat_temperature)
+    if not all(np.isfinite(t) and t > 0 for t in (macro, combat)):
+        raise ValueError("Downfall temperatures must be finite and positive")
+    if getattr(cfg, "downfall_opening_temperature", 1.0) != 1.0:
+        raise ValueError("Use either whole-run temperature mixing or the opening experiment")
+    if macro == combat == 1:
+        return None
+    return mix, macro, combat
+
+
+def tempered_run_logits(logits, run, macro, settings):
+    """Return the logits of a mixture of categorical laws, not a mixture of logits.
+
+    Sampling, optional exploration, the PPO likelihood, clipping and entropy
+    use this same function. All temperatures are chosen from public row
+    categories before the action. A unit-temperature component preserves
+    support for training alternatives that the colder component rarely visits.
+    """
+    if settings is None:
+        return logits
+    alpha, tm, tc = settings
+    run = torch.as_tensor(run, device=logits.device, dtype=torch.bool)
+    macro = torch.as_tensor(macro, device=logits.device, dtype=torch.bool)
+    raw = logits.float()
+    temp = torch.where(macro, tm, tc)[:, None]
+    cold = raw / temp
+    if alpha == 1:
+        return torch.where(run[:, None], cold, raw)
+    # logaddexp(-inf, -inf) has an undefined derivative. Clear only the
+    # padding entries before the blend and restore the mask afterwards.
+    pad = torch.isneginf(raw)
+    a = raw.log_softmax(-1).masked_fill(pad, 0.0)
+    b = cold.log_softmax(-1).masked_fill(pad, 0.0)
+    blend = torch.logaddexp(a + np.log1p(-alpha), b + np.log(alpha))
+    return torch.where(run[:, None], blend.masked_fill(pad, -torch.inf), raw)
 
 
 def is_macro(o) -> bool:
@@ -425,20 +731,24 @@ def boss_end_hp_cost(cfg, hp: float, max_hp: float) -> float:
 
 
 def settle_run_boss(cfg, t, o) -> None:
-    cost = boss_end_hp_cost(cfg, o.hp, o.max_hp)
-    if cost:
-        t.rewards[-1] -= cost
-        reward_event(t, "boss_end_hp", -cost)
     act, _, enc = t.cb_key.split(":", 2)
     t.bosses.append([f"{act}:{enc}", not o.done or o.victory])
-    # 第三幕（A10 连打两个 Boss）打赢第一个、局还没结束：里程碑奖励（2026-10-26 起，默认 0）
-    if act != "2" or o.done:
+    first_of_pair = False
+    if act == "2":
+        if t.boss_route is None:
+            first_of_pair = not o.done and sum(b[0].startswith("2:") for b in t.bosses) == 1
+        else:
+            pair = t.boss_route[2]
+            first_of_pair = (len(pair) == 2 and len(t.fought_bosses) == 3
+                             and t.fought_bosses[-1] == enc == pair[0])
+    if not first_of_pair:
+        cost = boss_end_hp_cost(cfg, o.hp, o.max_hp)
+        if cost:
+            t.rewards[-1] -= cost
+            reward_event(t, "boss_end_hp", -cost)
         return
-    if t.boss_route is None:
-        first = sum(b[0].startswith("2:") for b in t.bosses) == 1
-    else:
-        first = len(t.fought_bosses) == 3 and t.fought_bosses[-1] == enc == t.boss_route[2][0]
-    if first:
+    # 第三幕连战首战免余血惩罚，打赢并进入下一战时照常结算里程碑。
+    if not o.done:
         ms = milestone_scale(cfg, t.version); t.ms_full += cfg.act3_boss_reward
         t.rewards[-1] += ms * cfg.act3_boss_reward
         reward_event(t, "boss3_first", ms * cfg.act3_boss_reward)
@@ -648,6 +958,7 @@ def luck_ended(o) -> bool:
 
 
 def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> None:
+    opening_t = validated_temperature(cfg.downfall_opening_temperature)
     torch.set_num_threads(cfg.actor_threads); use_tf32()
     parent = os.getppid()
     if cfg.actor_device == "tpu":
@@ -666,6 +977,16 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     cat = Catalog()
     vocab = cat.vocab
     free_pots = {i for i, k in enumerate(vocab) if k.startswith("POTION.") and k[len("POTION."):] in set(cfg.potion_free)}
+    run_temperatures = downfall_temperatures(cfg)
+    block_size = getattr(cfg, "downfall_response_block", 0)
+    reporter = RunPolicyReporter(cfg.run_dir, rank, block_size) if block_size and cfg.downfall_full_run else None
+    rematches = None
+    retry_share = getattr(cfg, "downfall_rematch_fraction", 0.)
+    if cfg.downfall_full_run and retry_share:
+        if cfg.fixed_boss_hands:
+            raise ValueError("Downfall rematches require fresh boss deals")
+        rematches = DownfallRematches(retry_share, cfg.seed * 1000 + rank + 8_100_019)
+
     explore = {k: float(v) for k, v in (cfg.explore_probs or {}).items() if float(v) > 0}
     cexp = {k: dict(v) for k, v in (cfg.combat_explore or {}).items() if any(float(x) > 0 for x in (v or {}).values())}
     if cexp and not cfg.explore_offpolicy:
@@ -678,6 +999,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     cur.pq_weight, cur.pq_power, cur.pq_drop, cur.pq_mix = cfg.boss_pq_weight, cfg.boss_pq_power, cfg.boss_pq_drop, cfg.boss_pq_mix
     policy_stage = {}
     downfall = None
+    downfall_settings = None
+    practice_events = defaultdict(Counter)
     snapshot_pools = {}
 
     def pools_for(bosses):
@@ -777,7 +1100,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     # 引擎的标准错误（卡住原因、异常堆栈）写到运行目录，便于事后查
     env = VecEnv(n, log=open(os.path.join(cfg.run_dir, "engine.log"), "ab"), engine=cfg.engine,
                  recycle_anon_mib=int(os.environ.get("STS2_ACTOR_ENGINE_RECYCLE_MIB", "0")),
-                 trim_anon_mib=int(os.environ.get("STS2_ACTOR_ENGINE_TRIM_MIB", "0")))
+                 trim_anon_mib=int(os.environ.get("STS2_ACTOR_ENGINE_TRIM_MIB", "0")),
+                 adaptive_reset_gc=(cfg.actor_device == "cuda" and is_forestcraft(cfg.character)))
     trajs: list[Trajectory | None] = [None] * n
     ready_obs: dict[int, object] = {}
     # 运气校正（config.luck_cv）：在途的推演 {引擎下标: 状态}；推演都回来、真实那一步也回来的，等下一次凑批时一起算价值
@@ -789,7 +1113,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     bonus_flags = {"bonus_hp": int(cfg.train_bonus_hp)} if cfg.train_bonus_hp else {}
 
     def start(i: int):
-        nonlocal downfall
+        nonlocal downfall, downfall_settings
         bosses = bool(policy_stage)
         focused = policy_stage.get("kind") == FOCUS_KIND
         whole_run = policy_stage.get("kind") == RUN_KIND
@@ -817,7 +1141,10 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             if bosses:
                 req["shadowverse_bosses"] = True
             if whole_run:
+                spec["opening_temperature"] = opening_t
                 req.update(whole_run_request(spec["seed"]))
+                if run_temperatures is not None:
+                    spec["run_temperatures"] = run_temperatures
                 req["fixed_boss_hands"] = cfg.fixed_boss_hands
                 ep_arch, arch_kind = list(FORESTCRAFT_INITIAL_4), "static"
             else:
@@ -841,6 +1168,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 req["archetypes"] = list(ep_arch)
                 spec["archetypes"] = list(ep_arch)
             trajs[i] = Trajectory(MODE_RUN, version, spec)
+            if reporter is not None and req.get(RUN_KIND) and not spec.get("start_act"):
+                trajs[i].policy_score = RunPolicyScore()
             trajs[i].archetypes = list(ep_arch) if ep_arch else None
             if ep_arch:
                 trajs[i].choices[f"ARCH:{arch_kind}"] += 1
@@ -857,13 +1186,19 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             spec = None
             solver.shadowverse_bosses = bosses
             if focused:
-                if downfall is None:
+                settings = practice or policy_stage
+                signature = (settings["training_bank_sha256"], settings["chain_fraction"], settings.get("second_fraction", 0.0))
+                if downfall_settings != signature:
                     bank = data_path(cfg.downfall_combat_bank or TRAINING_BANK)
-                    settings = practice or policy_stage
                     if file_sha256(bank) != settings["training_bank_sha256"]:
                         raise ValueError("Actor's Downfall training bank differs from the learner's")
-                    downfall = DownfallPractice(bank, rng, rank, settings["chain_fraction"])
-                spec = downfall.sample(pools.boss if practice else None)
+                    downfall = DownfallPractice(bank, rng, rank, signature[1], signature[2],
+                                              failure_mix=cfg.downfall_failure_mix if practice else 0.)
+                    downfall_settings = signature
+                spec = downfall.sample(pools.boss if practice else None, pools.boss2 if practice else ())
+                rematch_attempt = 0
+                if rematches is not None and practice:
+                    spec, rematch_attempt = rematches.sample(spec, version)
                 spec["fixed_boss_hands"] = cfg.fixed_boss_hands
             elif chain["path"]:
                 chain_reload()
@@ -893,6 +1228,17 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             if value_probe:
                 value_probe.begin(trajs[i])
             env.send(i, trajs[i].req)
+            if focused:
+                kind = practice_kind(spec["act"], spec.get("next_encounter"), spec.get("second"))
+                trajs[i].practice_kind = kind
+                trajs[i].practice_fractions = (downfall.chain_fraction, downfall.second_fraction)
+                practice_events[kind]["starts"] += 1
+                if rematch_attempt:
+                    trajs[i].rematch_attempt = rematch_attempt
+                    practice_events[kind]["rematch_starts"] += 1
+                    practice_events[kind]["rematch_attempt_" + str(rematch_attempt)] += 1
+                if spec.get("second_fallback"):
+                    practice_events[kind]["second_fallbacks"] += 1
 
     def log_stuck(t: Trajectory, reason: str, detail: str = "") -> None:
         """卡住的局记一行到 run_dir/stuck.jsonl（2026-10-27 起）：原因、哪一版、开局请求原文、依次走过的动作、最后几步的决策类型，
@@ -906,8 +1252,36 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
         except Exception as e:      # 记不下来不影响采集
             print(f"采集进程 {rank} 卡住记录写入失败：{e}", flush=True)
 
+    def take_practice_events():
+        events = {kind: dict(counts) for kind, counts in practice_events.items()}
+        practice_events.clear()
+        return events
+
     def end(t: Trajectory, final) -> None:
-        win = _finish(cfg, t, final, out_queue, rank)
+        if t.practice_kind:
+            events = practice_events[t.practice_kind]
+            events["episodes"] += 1
+            reached = t.practice_kind == "chain" and (t.stage2 is not None or int(getattr(final, "header", [0] * 24)[23]) >= 1)
+            if reached:
+                events["chain_reached"] += 1
+            won = final.victory and (t.practice_kind != "chain" or reached)
+            outcome = "stuck" if final.stuck else "wins" if won else "losses"
+            events[outcome] += 1
+            if t.rematch_attempt:
+                events["rematch_episodes"] += 1
+                events["rematch_" + outcome] += 1
+        elif rematches is not None and t.mode == MODE_RUN and t.rematch_snapshots:
+            for kind in rematches.record(t, final):
+                practice_events[kind]["rematch_candidates"] += 1
+        # Send reset/step/terminal counts even for zero-action failures and unfinished
+        # worlds, on the next trajectory with data. No terminal is counted as a reset.
+        telemetry = take_practice_events() if t.obs and practice_events else None
+        win = _finish(cfg, t, final, out_queue, rank, practice_events=telemetry)
+        if t.policy_score is not None:
+            reporter.finish(t.policy_score, t.version, win)
+        if (downfall is not None and downfall.loss_sampler.mix and t.mode == MODE_RUN
+                and (t.req or {}).get(RUN_KIND) and not final.stuck):
+            downfall.loss_sampler.observe(t.fought_bosses, dict(t.bosses))
         if value_probe:
             value_probe.finish(t, final)
         if t.tape and not final.stuck:
@@ -955,8 +1329,13 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             return
         if t.mode == MODE_RUN and o.extra and "combat" in o.extra:
             c = o.extra["combat"]
+            if t.boss_route is not None and int(c["act"]) == 2:
+                t.landmarks.setdefault("act3_first_fight", True)
             if t.boss_route is not None and c.get("scheduled_boss"):
                 t.fought_bosses.append(c["encounter"])
+                if len(t.fought_bosses) in (3, 4):
+                    key = "act3_first_boss" if len(t.fought_bosses) == 3 else "final_boss"
+                    t.landmarks.setdefault(key, True)
             t.room, t.cb_hp, t.cb_max = c["room"], o.hp, o.max_hp
             t.fight0 = len(t.obs)
             if srch is not None:
@@ -1003,7 +1382,14 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 nxt = vocab[int(o.header[17])] if c["room"] == "Boss" and not second and 0 < int(o.header[17]) < len(vocab) else None
                 # 第二个 Boss 的快照记下本幕已经打赢的第一个 Boss（单打时填进观测头部 16，与整局对齐，观测格式 15）
                 prev = next((b[0].split(":", 1)[1] for b in t.bosses if b[0].startswith(f"{c['act']}:")), None) if second else None
+                if second and t.boss_route is not None:
+                    pair = t.boss_route[2]
+                    scheduled_second = (c.get("scheduled_boss") and len(t.fought_bosses) == 4
+                                        and t.fought_bosses[2:] == pair and [f"2:{pair[0]}", True] in t.bosses)
+                    prev = pair[0] if scheduled_second else None
                 ent = pools.add(c, t.snap, t.view, second=second, next_encounter=nxt, prev_encounter=prev, archetypes=t.archetypes)
+                if rematches is not None and c.get("scheduled_boss"):
+                    rematches.remember(t, ent)
                 # 第三幕第一个 Boss：这一步算完价值后记到池里的这一条上（按学习潜力选题，决策记录 226）
                 t.pq_entry = ent if (cfg.boss_pq_weight and nxt) else None
                 solver.maybe_export(o.extra["combat"], t.snap)
@@ -1169,30 +1555,30 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                         logits, values, z = net.forward_phi(batch)
                     values_cv = values[len(ids) + len(views):].float().cpu().numpy() if cvo else None
                     logits, values = logits[:len(ids)], values[:len(ids)]
-                    if cuda_inference is None:
-                        dist = torch.distributions.Categorical(logits=logits)
-                        acts = dist.sample()
-                    else:
-                        # An exponential race samples the same categorical distribution in one pass.
-                        log_probs = logits.float().log_softmax(-1)
-                        noise = torch.empty_like(log_probs).exponential_()
-                        acts = (log_probs.exp() / noise).argmax(-1)
+                    if run_temperatures is not None:
+                        active_run = np.array([bool(trajs[i].req.get(RUN_KIND)) for i in ids])
+                        macro_mask = np.array([is_macro(o) for o in obs])
+                        logits = tempered_run_logits(logits, active_run, macro_mask, run_temperatures)
+                    if opening_t != 1.0:
+                        opening = opening_rows(modes, np.fromiter((o.act if trajs[i].req.get(RUN_KIND) else -1
+                                                                  for i, o in zip(ids, obs)), np.int32, len(obs)))
+                        logits = policy_logits(logits, opening, opening_t)
+                    acts, log_probs = sample_training_actions(logits, cuda_inference is not None)
                     if cfg.combat_greedy:       # 只训局外（决策记录 267）：整局里的战斗取概率最大的动作，局外照常采样
                         gm = torch.tensor([trajs[i].mode == MODE_RUN and not is_macro(o) for i, o in zip(ids, obs)], device=logits.device)
                         acts = torch.where(gm, logits.argmax(-1), acts)
                     if cfg.macro_greedy:        # 战斗阶段（决策记录 270）：整局里的局外决策取概率最大的动作，战斗照常采样
                         gm = torch.tensor([trajs[i].mode == MODE_RUN and is_macro(o) for i, o in zip(ids, obs)], device=logits.device)
                         acts = torch.where(gm, logits.argmax(-1), acts)
-                    logp = (dist.log_prob(acts) if cuda_inference is None else
-                            log_probs.gather(1, acts[:, None]).squeeze(1))
+                    logp = log_probs.gather(1, acts[:, None]).squeeze(1)
                 lsm = None
                 if cuda_inference is None:
                     acts, logp, values = acts.cpu().numpy(), logp.cpu().numpy(), values.cpu().numpy()
                 else:
                     need_macro = explore and not cfg.macro_greedy and (cfg.explore_until is None or version < cfg.explore_until)
                     need_combat = cexp and (cfg.combat_explore_until is None or version < cfg.combat_explore_until)
-                    need_distribution = any(mode == MODE_RUN and ((need_macro and is_macro(o)) or
-                                            (need_combat and o.in_combat)) for mode, o in zip(modes, obs))
+                    need_distribution = reporter is not None or any((mode == MODE_RUN and need_macro and is_macro(o)) or
+                                            (need_combat and o.in_combat) for mode, o in zip(modes, obs))
                     with torch.no_grad():
                         output = cuda_inference.readback(acts, logp, values, logits, return_distribution=need_distribution,
                                                         log_probs=log_probs)
@@ -1221,7 +1607,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                         if trajs[i].mode != MODE_RUN or not is_macro(obs[k]) or (spec := explore_spec(obs[k], vocab, explore, temper)) is None:
                             continue
                         if lsm is None:
-                            lsm = torch.log_softmax(logits.float(), -1).cpu().numpy()
+                            lsm = log_probs.float().cpu().numpy()
                         pi_k = np.exp(lsm[k, :obs[k].num_actions].astype(np.float64))
                         if (ex := explore_choice(obs[k], int(acts[k]), vocab, explore, rng, spec, pi_k)) is not None:
                             acts[k], logp[k], forced[k] = ex[1], lsm[k, ex[1]], True
@@ -1236,7 +1622,7 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                         if (spec := combat_explore_spec(obs[k], tr, vocab, cexp, room, cgate)) is None:
                             continue
                         if lsm is None:
-                            lsm = torch.log_softmax(logits.float(), -1).cpu().numpy()
+                            lsm = log_probs.float().cpu().numpy()
                         pi_k = np.exp(lsm[k, :obs[k].num_actions].astype(np.float64))
                         if (ex := combat_explore_choice(int(acts[k]), spec, rng)) is not None:
                             acts[k], logp[k], forced[k] = ex[1], lsm[k, ex[1]], True
@@ -1365,6 +1751,17 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 pr = None       # 抽中另存回放的局要每步的出手概率，一批里有才算一次
                 for k, i in enumerate(ids):
                     o, t, a = obs[k], trajs[i], int(acts[k])
+                    if t.policy_score is not None:
+                        if (k in skip_k or forced[k] or det[k] or explore or cexp or cfg.combat_greedy or cfg.macro_greedy
+                                or abs(logp[k] - logp_mu[k]) > 1e-5):
+                            t.policy_score.valid = False
+                        elif o.num_actions > 1 and t.policy_score.valid:
+                            if lsm is None:
+                                lsm = torch.log_softmax(logits.float(), -1).cpu().numpy()
+                            if abs(lsm[k, a] - logp[k]) > 1e-5:
+                                t.policy_score.valid = False
+                            else:
+                                t.policy_score.actions(o, a, np.exp(lsm[k, :o.num_actions].astype(np.float64)), vocab, t.room)
                     if k in skip_k:
                         env.send(i, skip_k[k])
                         continue
@@ -1391,12 +1788,19 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                         t.bv_last = bv_phi[k]
                     if (cfg.run_segment_steps and t.mode == MODE_RUN and o.decision == DecisionKind.MAP
                             and len(t.obs) - t.seg0 + t.seg_fill >= cfg.run_segment_steps):
-                        send_segment(t, float(values[k]), out_queue, rank, o)
+                        send_segment(t, float(values[k]), out_queue, rank, o,
+                                     practice_events=take_practice_events() if practice_events else None)
                     t.phi.append(float(phi[k]))
                     # 连打练习：头部 23（引擎记的第几场）到 1，就是第二场开打了
                     if t.stage2 is None and t.spec.get("next_encounter") and int(o.header[23]) >= 1:
                         t.stage2 = len(t.obs)
                     t.obs.append(o); t.actions.append(a); t.logp.append(float(logp[k])); t.logp_mu.append(float(logp_mu[k])); t.values.append(float(values[k])); t.rewards.append(0.0); t.vers.append(version); t.nv.append(float("nan"))
+                    if t.practice_kind:
+                        practice_events[t.practice_kind]["env_steps"] += 1
+                        if t.rematch_attempt:
+                            practice_events[t.practice_kind]["rematch_env_steps"] += 1
+                    elif (t.req or {}).get(RUN_KIND):
+                        practice_events["whole_run"]["env_steps"] += 1
                     if getattr(t, "pq_entry", None) is not None:
                         t.pq_entry["v"] = float(values[k]); t.pq_entry = None
                     t.forced.append(bool(forced[k])); t.anc.append(bool(anc_step[k])); t.det.append(bool(det[k]))
@@ -1679,7 +2083,12 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
         co = {**co, "co_m": cm, "co_hp": ch, "co_vid": cv, "co_y": cy}
     stage = {key: True for key in ("shadowverse_bosses", "downfall_combat") if (t.req or {}).get(key)}
     if (t.req or {}).get(RUN_KIND):
-        stage.update({RUN_KIND: True, "shadowverse_boss_route": t.boss_route, "run_seed": t.spec["seed"]})
+        stage["run_landmarks"] = [key for key, pending in t.landmarks.items() if pending]
+        for key in stage["run_landmarks"]:
+            t.landmarks[key] = False
+        if "run_temperatures" in t.spec:
+            stage["run_temperatures"] = t.spec["run_temperatures"]
+        stage.update({RUN_KIND: True, "opening_temperature": t.spec.get("opening_temperature", 1.0), "shadowverse_boss_route": t.boss_route, "run_seed": t.spec["seed"]})
     return {**co, **stage, "aux_m": aux_m, "aux_win": aux_win, "aux_hp": aux_hp, "mode": t.mode, "macro": np.array([t.mode == MODE_RUN and is_macro(o) for o in frames], bool),
             "phi": np.array(t.phi[s:], np.float32), "ragged": ragged,
             "actions": np.array(t.actions[s:], np.int64), "logp": np.array(t.logp[s:], np.float32),
@@ -1693,9 +2102,12 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
                                "split": t.probe["split"], "start": s, "segment_id": len(t.probe["segments"])}} if t.probe else {})}
 
 
-def send_segment(t: Trajectory, boot: float, out_queue, rank: int, after=None) -> None:
+def send_segment(t: Trajectory, boot: float, out_queue, rank: int, after=None, *, practice_events=None) -> None:
     """整局中途送出一段（run_segment_steps）：只有逐步数据，不计入对局统计；结局和整局统计随最后一段送。after 为这一段之后的选路线帧。"""
-    _put(out_queue, ("traj", rank, {**_steps(t, boot, after), "segment": True, "version": t.version}))
+    item = {**_steps(t, boot, after), "segment": True, "version": t.version}
+    if practice_events:
+        item["downfall_events"] = practice_events
+    _put(out_queue, ("traj", rank, item))
     if t.probe:
         t.probe["segments"].append({"start": t.seg0, "end": len(t.obs), "boot": float(boot), "terminal": False})
     if t.mode == MODE_RUN and not (t.probe and t.probe["selected"]):
@@ -1705,7 +2117,7 @@ def send_segment(t: Trajectory, boot: float, out_queue, rank: int, after=None) -
     t.seg_fill = 0
 
 
-def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
+def _finish(cfg, t: Trajectory, final, out_queue, rank: int, *, practice_events=None) -> bool:
     """对局结束：补上终局奖励，把轨迹打包送出；返回是否打赢。"""
     win = bool(final.victory) and not final.stuck
     if not t.obs:
@@ -1786,6 +2198,8 @@ def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
     _put(out_queue, ("traj", rank, {
         **_steps(t, 0.0, final),
         **run_evidence,
+        **({"downfall_events": practice_events} if practice_events else {}),
+        **({"practice_fractions": t.practice_fractions} if t.practice_kind else {}),
         "shaped": t.shaped, "phi_label": phi_label, "hp_shaped": t.hp_shaped, "choices": dict(t.choices),
         "pot_wasted": t.pot_wasted, "deck_shaped": t.deck_shaped,
         "dmg_shaped": t.dmg_shaped, "pot_cost": t.pot_cost, "skip_cost": t.skip_cost, "relic_shaped": t.relic_shaped,

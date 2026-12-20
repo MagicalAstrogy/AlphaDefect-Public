@@ -1,0 +1,7 @@
+/data/
+/game/
+/python/runs/
+*.pt
+*.pth
+*.log
+.pytest_cache/

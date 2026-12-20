@@ -155,6 +155,14 @@ public sealed partial class Observation
                 (c4, c5, c6, c7) = (pot29.C4, pot29.C5, pot29.C6, pot29.C7);
                 killed = pot29.Killed;
             }
+            var shadow = V30 && inCombat ? ShadowverseAction30(ch, me) : null;
+            if (shadow != null)
+            {
+                (c4, c5, c6) = (shadow.PerHit, shadow.Hits, shadow.Total);
+                killed = shadow.Gone;
+                c7 = killed?.Count ?? 0;
+                if (shadow.HpLost != null) hl = shadow.HpLost;
+            }
             // 版本 15：占卜的候选 4–7 见 SphereView.Dig
             if (ch.Kind == ActionKind.MinigameCell) (c4, c5, c6, c7) = (dig.a, dig.b, dig.c, dig.d);
             // 版本 16：购买候选 4 买了会员卡之后的价格（会员卡把价格乘 0.5，游戏取整数），5 这件就是会员卡，6 店里在卖会员卡、自己还没有；
@@ -172,7 +180,7 @@ public sealed partial class Observation
             // 结束回合候选的 10 为现在的预计掉血；其余战斗候选 8、9 为 0。抽牌、随机效果、减攻击的负面状态不算；战斗外全为 0
             float c8 = 0, c9 = 0, c10 = 0, c11 = 0, g12v = 0, g13v = 0;
             // 格式 29：战斗内 8–13 与新列 14、15、17 改走 CombatCand29（Cand29.cs，包 3）；战斗外的同名计数（新列 14–17，G33）
-            if (V29 && inCombat) (c8, c9, c10, c11, g12v, g13v) = CombatCand29(ch, me, killed, hl, pout, riderBlock, selfLoss, ostyEx, pot29);
+            if (V29 && inCombat) (c8, c9, c10, c11, g12v, g13v) = CombatCand29(ch, me, killed, hl, pout, riderBlock, selfLoss, ostyEx, pot29, shadow);
             else if (V29) DeckCounts29(ch, me);
             else if (inCombat && _lossAfter != null)
             {

@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from concurrent.futures import Future
 from queue import Queue
 from types import SimpleNamespace
@@ -35,6 +36,98 @@ def test_mixed_practice_replays_matching_run_entries_and_falls_back_to_bank(monk
     practice.singles = [other, encounter]
     assert practice.sample(pools)["player_snapshot"] == "first-entry"
     assert practice.sample(pools)["player_snapshot"] == "bank"
+
+
+def test_practice_arms_change_only_one_fraction():
+    from sts2rl.config import TrainConfig
+
+    folder = Path(__file__).resolve().parents[2] / "tools/colab"
+    def load(arm):
+        name = "forestcraft_downfall" + (f"_{arm}" if arm else "") + "_config.json"
+        return TrainConfig.from_args(["--config", str(folder / name)])
+    production, e1, e2 = [load(arm) for arm in ("", "e1", "e2")]
+    # E1 and E2 remain the original paired experiment. The live recipe now
+    # also draws real second fights from the Act 3 single-fight budget.
+    defaults = TrainConfig()
+    assert defaults.downfall_chain_fraction == e2.downfall_chain_fraction == .10
+    assert defaults.downfall_second_fraction == e1.downfall_second_fraction == 0
+    assert production.run_fraction == e1.run_fraction == e2.run_fraction == .7
+    assert production.downfall_chain_fraction == e1.downfall_chain_fraction == .25
+    assert production.downfall_second_fraction == .12
+    assert production.downfall_failure_mix == .5
+    assert production.macro_choice_trace and production.downfall_split_combat_adv
+    assert e2.to_dict() == dict(e1.to_dict(), downfall_chain_fraction=.10, downfall_second_fraction=.15)
+
+
+@pytest.mark.parametrize("chain,second", [(-.1, 0), (1, 0), (.1, -.1), (.1, .46), (.25, float("nan"))])
+def test_invalid_practice_budget(chain, second):
+    with pytest.raises(ValueError):
+        downfall.validate_practice_fractions(chain, second)
+
+
+def test_second_only_uses_true_entry_and_preserves_act_one_two_quota(monkeypatch):
+    from collections import Counter
+    roots = tuple((dict(act=act, player_snapshot="bank"),) for act in range(3))
+    monkeypatch.setattr(downfall, "training_roots", lambda _: roots)
+    first, same_profession, other = downfall.BOSSES_BY_ACT[2][:3]
+    real = dict(act=2, second=True, prev=first, encounter=other, snap="post-first-snapshot")
+    pool = [real, dict(real, prev=same_profession, encounter=first), dict(real, second=False),
+            dict(real, prev=None), dict(real, act=1)]
+    practice = downfall.DownfallPractice("unused", np.random.default_rng(17031), 0, .1, .15)
+    counts = Counter()
+    for _ in range(20000):
+        spec = practice.sample(second_pool=pool)
+        kind = downfall.practice_kind(spec["act"], spec.get("next_encounter"), spec.get("second"))
+        counts[kind] += 1
+        if kind == "chain":
+            assert downfall.profession(spec["encounter"]) != downfall.profession(spec["next_encounter"])
+        if kind == "second_only":
+            assert (spec["prev_encounter"], spec["encounter"], spec["player_snapshot"]) == (first, other, real["snap"])
+            assert "next_encounter" not in spec
+    expected = dict(chain=.1, act1_single=.225, act2_single=.225, act3_single=.30, second_only=.15)
+    assert set(counts) == set(expected)
+    for kind, fraction in expected.items():
+        assert counts[kind] / 20000 == pytest.approx(fraction, abs=.009)
+
+
+def test_missing_second_entry_falls_back_to_the_same_act_three_single(monkeypatch):
+    roots = tuple((dict(act=act, player_snapshot=f"bank-{act}"),) for act in range(3))
+    monkeypatch.setattr(downfall, "training_roots", lambda _: roots)
+    practice = downfall.DownfallPractice("unused", np.random.default_rng(3), 0, 0, .5)
+    practice.singles = [downfall.BOSSES_BY_ACT[2][1]]
+    spec = practice.sample()
+    assert spec["second_fallback"] and not spec.get("second")
+    assert spec["act"] == 2 and spec["player_snapshot"] == "bank-2"
+    assert "prev_encounter" not in spec and "next_encounter" not in spec
+
+
+def test_second_only_native_header():
+    prev, _, cur = downfall.BOSSES_BY_ACT[2][:3]
+    spec = dict(act=2, encounter=cur, second=True, prev_encounter=prev)
+    obs = SimpleNamespace(act=2, header=np.zeros(26, dtype=int))
+    vocab = ["", "ENCOUNTER." + prev, "ENCOUNTER." + cur]
+    obs.header[16:18] = [1, 2]
+    obs.header[23:26] = [0, 1, 1]
+    assert downfall.native_boss_matches(obs, spec, vocab)
+    obs.header[16:18] = [2, 0]
+    assert not downfall.native_boss_matches(obs, spec, vocab)
+
+
+def test_lethal_opening_preserves_native_boss_identity():
+    from sts2env import Sts2Env
+
+    boss, _, other = downfall.BOSSES_BY_ACT[2][:3]
+    base = dict(character=downfall.FORESTCRAFT_ID, ascension=10, act=2,
+                seed="DWF-RESET-REGRESSION", encounter=boss, shadowverse_bosses=True,
+                hp=1, max_hp=100, relics=["ROYAL_POISON"])
+    with Sts2Env() as env:
+        vocab = env.vocab()
+        for fields in ({}, {"next_encounter": other}, {"second": True, "prev_encounter": other}):
+            spec = dict(base, **fields)
+            obs = env.reset_combat(spec)
+            assert obs.done and not obs.victory and obs.hp == obs.steps == 0
+            assert not obs.in_combat and downfall.native_boss_matches(obs, spec, vocab)
+            assert not downfall.native_boss_matches(obs, dict(spec, encounter=other), vocab)
 
 
 def test_downfall_round_counts_missing_games_and_separates_chains():

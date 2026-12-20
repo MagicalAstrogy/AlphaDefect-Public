@@ -336,7 +336,7 @@ public sealed partial class Observation
     /// 出牌之外、药水之外、不是消耗弃牌选牌的战斗候选同格式 28（结束回合的 10 为现在的预计掉血）。
     /// </summary>
     (float c8, float c9, float c10, float c11, float g12, float g13) CombatCand29(Choice ch, Player me, List<Creature>? killed, Dictionary<Creature, float>? hl,
-        Dictionary<Creature, int>? pout, float riderBlock, float selfLoss, float ostyEx, Pot29? pot)
+        Dictionary<Creature, int>? pout, float riderBlock, float selfLoss, float ostyEx, Pot29? pot, ShadowAction30? shadow)
     {
         float c8 = 0, c9 = 0, c10 = 0, c11 = 0;
         var cs = me.Creature.CombatState!;
@@ -359,7 +359,7 @@ public sealed partial class Observation
             {
                 var (_, pb, _) = Preview(played, tgt);
                 Preview(played, null);
-                if (!played.GainsBlock) pb = 0;                                    // G37：能力牌的 Block 是层数（创世之柱、厄运之衣）
+                if (!played.GainsBlock && !(V30 && played is shadowversebydmod.Scripts.Cards.CardCraft.Elfin.FairyTamer)) pb = 0;                                    // G37：能力牌的 Block 是层数（创世之柱、厄运之衣）
                 if (played is EscapePlan && !EscapeSkillSure(me)) pb = 0;          // G46
                 // 合并后核对 G02：重振精神每消耗一张非攻击牌一份格挡，第二张起由 Riders29 的 ownGains 补上，这里的基数在一张都没得消耗时为 0
                 if (pb > 0 && !(played is SecondWind && ExhaustOthers(played, me) == 0)) c8 = CardBlockTotal(played, pb, plays);
@@ -379,6 +379,7 @@ public sealed partial class Observation
                     foreach (var wp in f.GetPowerInstances<WitheringPresencePower>())
                         if (wp.DisplayAmount >= 1 && wp.DisplayAmount <= plays) witherGen += 1 + (plays - wp.DisplayAmount) / 6;
                 gains = true;
+                if (V30) gain += DownfallPlayGains30(played, me, plays, killed);
             }
             else if (ch.Kind == ActionKind.UsePotion && ch.A is PotionModel pot2)
             {
@@ -389,6 +390,13 @@ public sealed partial class Observation
                     if (pot.Killed != null) skip = killed = pot.Killed;
                     gain = PotionGains29(pot2, me, handAfter) + pot.Gain;
                 }
+                gains = true;
+            }
+            else if (shadow != null)
+            {
+                c8 = shadow.Block;
+                skip = killed;
+                gain = shadow.Gain;
                 gains = true;
             }
             else if ((sel = SelectFx29(ch, me, hl)) != null)
@@ -499,7 +507,7 @@ public sealed partial class Observation
             IReadOnlyCollection<CardModel>? goneAll = played != null ? _autoGone : sel != null ? sel.All : pot?.Gone;
             fx = new CandFx(c8, played != null && played.Type == CardType.Attack, hd, plat, intg, bufN, boost, goneAll)
             {
-                SelfLoss = selfLoss, Dead = killed, Thorns = _thornsGain, Gambit = played is TheGambit, Played = played,
+                SelfLoss = selfLoss, HpGain = shadow?.HpGain ?? 0, Dead = killed, Thorns = _thornsGain, Gambit = played is TheGambit, Played = played,
             };
         }
         catch { }
@@ -532,9 +540,9 @@ public sealed partial class Observation
             if (extraNext && played is TheHangedMan hm && !(selfLoss > 0)) c10 += CardSelfHpLoss(me, hm);
             // 第 5 步：流沙（同格式 28）
             if (_devourer != null && !(skip?.Any(x => ReferenceEquals(x, _devourer)) ?? false) && played is not FranticEscape)
-                c10 = me.Creature.CurrentHp;
+                c10 = me.Creature.CurrentHp + (shadow?.HpGain ?? 0);
         }
-        c11 = me.Creature.CurrentHp - c10;
+        c11 = me.Creature.CurrentHp + (shadow?.HpGain ?? 0) - c10;
         // G32 NOT_YET：按回血之后的生命（v0.113.1 没有回血钩子，CreatureCmd.Heal 直接加，封顶最大生命）
         if (played is NotYet ny && ny.DynamicVars.TryGetValue("Heal", out var hv))
             c11 = Math.Min(me.Creature.MaxHp, me.Creature.CurrentHp + (float)hv.BaseValue * plays) - c10;

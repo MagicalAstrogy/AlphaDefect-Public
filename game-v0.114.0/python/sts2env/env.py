@@ -169,11 +169,76 @@ class Sts2Env:
     def __exit__(self, *exc): self.close()
 
 
+def _anon_kib(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/status") as status:
+            return next(int(line.split()[1]) for line in status if line.startswith("RssAnon:"))
+    except (FileNotFoundError, StopIteration):
+        return 0
+
+
+class _GroupMemory:
+    """Limit decisions use the train cgroup, including reclaimable pages and recent pressure."""
+    def __init__(self):
+        root = Path("/sys/fs/cgroup")
+        candidates = [Path("/var/colab/cgroup/jupyter-children")]
+        try:
+            for line in Path("/proc/self/cgroup").read_text().splitlines():
+                if line.startswith("0::/"):
+                    parts = Path(line[4:]).parts
+                    if ".." not in parts:
+                        member = root.joinpath(*parts)
+                        candidates.extend((member, *(p for p in member.parents if root in p.parents)))
+        except OSError:
+            pass
+        candidates.append(root)
+        self.groups = [p for p in dict.fromkeys(candidates) if (p / "memory.current").is_file()]
+        self.next_read = 0.
+        self.pressure_until = 0.
+        self.events = {}
+        self.low = False
+
+    def pressured(self) -> bool:
+        now = time.monotonic()
+        if now < self.next_read:
+            return self.low or now < self.pressure_until
+        self.next_read = now + 1.
+        self.low = False
+        try:
+            with open("/proc/meminfo") as f:
+                available = next(int(row.split()[1]) * 1024 for row in f if row.startswith("MemAvailable:"))
+            self.low = available < 4 * 2**30
+            for group in self.groups:
+                limits = [(group / name).read_text().strip() for name in ("memory.high", "memory.max")]
+                finite = [int(v) for v in limits if v != "max"]
+                if not finite:
+                    continue
+                limit = min(finite)
+                current = int((group / "memory.current").read_text())
+                stat = dict(row.split() for row in (group / "memory.stat").read_text().splitlines())
+                # Discount half the inactive file pages rather than assuming all are reclaimable.
+                headroom = limit - current + int(stat["inactive_file"]) // 2
+                self.low |= headroom < min(8 * 2**30, limit // 20)
+                events = dict(row.split() for row in (group / "memory.events").read_text().splitlines())
+                count = sum(int(events.get(k, 0)) for k in ("high", "max", "oom", "oom_kill"))
+                if count > self.events.get(group, count):
+                    self.pressure_until = now + 10.
+                self.events[group] = count
+                pressure = group / "memory.pressure"
+                if pressure.exists():
+                    full = next(row for row in pressure.read_text().splitlines() if row.startswith("full "))
+                    self.low |= float(dict(v.split("=") for v in full.split()[1:])["avg10"]) >= 1.
+        except (OSError, StopIteration, KeyError, ValueError):
+            self.low = True
+        return self.low or now < self.pressure_until
+
+
 class VecEnv:
     """N 个引擎进程。请求先全部发出、再依次读取，各进程并行计算。"""
 
     def __init__(self, n: int, dll: Path = DEFAULT_DLL, labels: bool = False, log: Any = subprocess.DEVNULL,
-                 engine: str | None = None, *, recycle_anon_mib: int = 0, trim_anon_mib: int = 0):
+                 engine: str | None = None, *, recycle_anon_mib: int = 0, trim_anon_mib: int = 0,
+                 adaptive_reset_gc: bool = False):
         if recycle_anon_mib < 0 or (recycle_anon_mib and not Path("/proc/self/status").is_file()):
             raise ValueError("A simulator memory limit requires Linux procfs and a nonnegative MiB value")
         if trim_anon_mib < 0 or (trim_anon_mib and
@@ -181,6 +246,10 @@ class VecEnv:
             raise ValueError("Managed heap trimming requires a C# simulator and a threshold below its recycle limit")
         self._trim_anon_kib = trim_anon_mib * 1024
         self._recycle_anon_kib = recycle_anon_mib * 1024
+        self._group_memory = _GroupMemory() if trim_anon_mib and adaptive_reset_gc else None
+        self._trim_after = [0.] * n
+        self._trim_misses = [0] * n
+        self._reset_after_gc: dict[int, tuple[dict, int]] = {}
         self._args = (dll, labels, log, engine or default_engine())
         self.envs = [Sts2Env(*self._args) for _ in range(n)]
         self._pending: set[int] = set()
@@ -253,10 +322,13 @@ class VecEnv:
 
     def send(self, i: int, req: dict) -> None:
         """向第 i 个进程发请求（{"op": "step", "action": a} 或 reset 请求），不等待结果。"""
+        if i in self._reset_after_gc:
+            raise RuntimeError("The simulator is preparing its next episode")
         if req.get("op") == "reset":
             req = dict(req, labels=self.envs[i].labels)
             if self._recycle_anon_kib and self._sel is not None and i not in self._pending:
-                self._prepare_actor_reset(i, req)
+                if self._prepare_actor_reset(i, req):
+                    req = {"op": "prepare_episode_reset"}
         try:
             if i in self._writes:
                 raise RuntimeError("A request is still being written to this simulator")
@@ -317,11 +389,30 @@ class VecEnv:
                     continue
                 self._pending.discard(i)
                 try:
-                    out.append((i, parse(proc.recv())))
-                except EngineError as e:
+                    packet = proc.recv()
+                    if i in self._reset_after_gc:
+                        self._finish_actor_reset(i, packet)
+                        self._pending.add(i)
+                        handled_write = True
+                        continue
+                    out.append((i, parse(packet)))
+                except (EngineError, OSError, ValueError, KeyError) as e:
+                    if i in self._reset_after_gc:
+                        # Only the maintenance command was issued. A failed worker has
+                        # never received the saved episode, so it can be started once.
+                        req, _ = self._reset_after_gc[i]
+                        self._respawn(i)
+                        try:
+                            self._send_reset(i, req)
+                        except OSError as write_error:
+                            out.append((i, EngineError(str(write_error))))
+                        else:
+                            self._pending.add(i)
+                            handled_write = True
+                        continue
                     if i in self._writes or proc.p.poll() is not None:
                         self._respawn(i)
-                    out.append((i, e))
+                    out.append((i, e if isinstance(e, EngineError) else EngineError(str(e))))
             if out or not handled_write or timeout == 0:
                 return out
             if deadline is not None:
@@ -329,21 +420,58 @@ class VecEnv:
                 if not timeout:
                     return out
 
-    def _prepare_actor_reset(self, i: int, req: dict) -> None:
-        """At an async episode boundary, recycle at the hard limit or trim a warm CLR heap."""
-        old = self.envs[i]
-        pid = old._proc.p.pid
-        try:
-            with open(f"/proc/{pid}/status") as status:
-                used = next((int(line.split()[1]) for line in status if line.startswith("RssAnon:")), 0)
-        except FileNotFoundError:
-            return
-        if used < self._recycle_anon_kib:
-            if self._trim_anon_kib and used >= self._trim_anon_kib:
+    def _prepare_actor_reset(self, i: int, req: dict) -> bool:
+        """Consider memory work only after the actor has finished with the old episode."""
+        pid = self.envs[i]._proc.p.pid
+        used = _anon_kib(pid)
+        hard, soft = self._recycle_anon_kib, self._trim_anon_kib
+        if self._group_memory is None:
+            if soft and soft <= used < hard:
                 req["trim_managed_heap"] = True
-            return
+            if used >= hard:
+                self._replace_at_reset(i, used, "hard_limit")
+            return False
+        if used < soft:
+            return False
+        pressure = self._group_memory.pressured()
+        ceiling = hard + min(32 * 1024, hard - soft)
+        if used >= ceiling or (used >= hard and (pressure or self._trim_misses[i] >= 2)):
+            self._replace_at_reset(i, used, "ceiling" if used >= ceiling else "pressure_or_misses")
+            return False
+        if time.monotonic() < self._trim_after[i] or (used < hard and self._trim_misses[i] >= 2):
+            return False
+        self._reset_after_gc[i] = (req, used)
+        return True
+
+    def _finish_actor_reset(self, i: int, packet: bytes) -> None:
+        req, before = self._reset_after_gc[i]
+        receipt = json.loads(packet)
+        if receipt["op"] != "episode_reset_ready":
+            raise EngineError("Unexpected episode maintenance reply")
+        pid = self.envs[i]._proc.p.pid
+        after = _anon_kib(pid)
+        hard, soft = self._recycle_anon_kib, self._trim_anon_kib
+        effective = after > 0 and (after < soft or before - after >= min(8 * 1024, hard - soft))
+        self._trim_misses[i] = 0 if effective else self._trim_misses[i] + 1
+        self._trim_after[i] = time.monotonic() + 60.
+        pressure = self._group_memory.pressured()
+        retire = (not after or after >= hard + min(32 * 1024, hard - soft)
+                  or (after >= hard and (pressure or self._trim_misses[i] >= 2))
+                  or (pressure and not effective and after >= soft))
+        record = dict(receipt, time=time.time(), pid=pid, anon_before_kib=before, anon_after_kib=after,
+                      misses=self._trim_misses[i], pressure=pressure, restart=retire)
+        print("Simulator GC " + json.dumps(record, separators=(",", ":")), flush=True)
+        if retire:
+            self._replace_at_reset(i, after, "post_gc")
+        # No episode has started since the request was saved. Dispatch it exactly once.
+        self._reset_after_gc.pop(i, None)
+        self._send_reset(i, req)
+
+    def _replace_at_reset(self, i: int, used: int, reason: str) -> None:
+        pid = self.envs[i]._proc.p.pid
         self._respawn(i, graceful=True)
-        print(f"Simulator {pid} replaced by {self.envs[i]._proc.p.pid} at episode reset, anonymous memory {used // 1024} MiB", flush=True)
+        print(f"Simulator {pid} replaced by {self.envs[i]._proc.p.pid} at episode reset, "
+              f"anonymous memory {used // 1024} MiB reason={reason} t={time.time():.3f}", flush=True)
 
     def _respawn(self, i: int, *, graceful: bool = False) -> None:
         old = self.envs[i]
@@ -362,6 +490,9 @@ class VecEnv:
             new.close()
             raise
         self.envs[i] = new
+        self._trim_after[i] = 0.
+        self._trim_misses[i] = 0
+        self._reset_after_gc.pop(i, None)
         if not graceful:
             old._proc.p.kill()
         old.close()

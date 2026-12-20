@@ -99,7 +99,9 @@ public sealed partial class Observation
         // 24、25 按这次练习实际要打的场数算（单打一个 Boss 为 0、1；连打第一场 0、2，第二场 1、1；第二个 Boss 单打 1、1）；非 Boss 练习全为 0
         if (run.CombatOnly)
         {
-            if (inCombat && s.CurrentRoom is CombatRoom { RoomType: RoomType.Boss } br)
+            // 开场效果可能在第一次决策前结束战斗。首帧仍需用实际房间核验练习目标。
+            bool terminalReset = run.Steps == 0 && d.Kind == DecisionKind.GameOver;
+            if ((inCombat || terminalReset) && s.CurrentRoom is CombatRoom { RoomType: RoomType.Boss } br)
             {
                 int cur = Vocab.Id(br.Encounter);
                 if (BossPrev != 0) { Header[16] = BossPrev; Header[17] = cur; Header[24] = 1; Header[25] = 1; }
